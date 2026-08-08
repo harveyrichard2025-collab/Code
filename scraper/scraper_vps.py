@@ -676,7 +676,14 @@ def human_mouse_move(page):
 
 
 def launch_browser(p, proxy_url=None):
-    """Launch a Chromium browser. Caller MUST call browser.close() explicitly."""
+    """Launch a Chromium browser. Caller MUST call browser.close() explicitly.
+
+    Proxy is set at BOTH launch() and new_context() — Chromium does not
+    reliably inherit a launch-level proxy into contexts created via
+    browser.new_context(), so UCC calls (which need proxy routing) were
+    silently going out on the VPS's direct IP with only the launch-level
+    setting. SAFER/DOT calls pass proxy_url=None and stay unaffected.
+    """
     launch_kwargs = dict(
         headless=True,
         args=[
@@ -686,15 +693,17 @@ def launch_browser(p, proxy_url=None):
             "--disable-gpu",
         ],
     )
-    if proxy_url:
-        launch_kwargs["proxy"] = parse_proxy(proxy_url)
-    browser = p.chromium.launch(**launch_kwargs)
-    context = browser.new_context(
+    context_kwargs = dict(
         user_agent=random.choice(USER_AGENTS),
         viewport={"width": random.randint(1200, 1440), "height": random.randint(700, 900)},
         locale="en-US",
         timezone_id="America/New_York",
     )
+    if proxy_url:
+        launch_kwargs["proxy"] = parse_proxy(proxy_url)
+        context_kwargs["proxy"] = {"server": proxy_url}
+    browser = p.chromium.launch(**launch_kwargs)
+    context = browser.new_context(**context_kwargs)
     return browser, context
 
 
@@ -738,6 +747,13 @@ def _row_to_carrier(row, tier):
     }
 
 
+def _soql_timestamp(d):
+    """Full ISO8601 SoQL timestamp literal — the conservative, always-valid
+    form for floating_timestamp columns (a bare YYYY-MM-DD is accepted by
+    some Socrata datasets but not guaranteed across all of them)."""
+    return d.strftime("%Y-%m-%dT00:00:00.000")
+
+
 def _fetch_dot_dataset(endpoint, where, limit, order="add_date DESC"):
     carriers, offset, page_size = [], 0, 1000
     session = _requests_session()
@@ -749,7 +765,8 @@ def _fetch_dot_dataset(endpoint, where, limit, order="add_date DESC"):
         resp = fetch_with_retry(endpoint, params=params, session=session)
         if resp is None or resp.status_code != 200:
             code = resp.status_code if resp is not None else "no response"
-            log(f"  API error fetching {endpoint}: {code}", "WARNING")
+            body = resp.text[:300] if resp is not None else ""
+            log(f"  API error fetching {endpoint}: {code} — {body}", "WARNING")
             break
         rows = resp.json()
         if not rows:
@@ -769,12 +786,15 @@ def _fetch_dot_dataset(endpoint, where, limit, order="add_date DESC"):
 
 def fetch_motus_tier1(limit=200):
     today = datetime.now()
-    start = (today - timedelta(days=7)).strftime("%Y-%m-%d")
-    end = (today - timedelta(days=2)).strftime("%Y-%m-%d")
-    where = (f"status_code='A' AND power_units>='1' AND power_units<='5' "
+    start_d = today - timedelta(days=7)
+    end_d = today - timedelta(days=2)
+    start, end = _soql_timestamp(start_d), _soql_timestamp(end_d)
+    # power_units is numeric on nakq-58th — quoting it as a string ('1'..'5')
+    # is a SoQL type-mismatch that Socrata rejects with HTTP 400.
+    where = (f"status_code='A' AND power_units>=1 AND power_units<=5 "
              f"AND (email_address IS NOT NULL OR phone IS NOT NULL) "
              f"AND add_date>='{start}' AND add_date<'{end}'")
-    log(f"Fetching MOTUS T1 ({start} to {end}), target {limit}...")
+    log(f"Fetching MOTUS T1 ({start_d.date()} to {end_d.date()}), target {limit}...")
     carriers = _fetch_dot_dataset(MOTUS_ENDPOINT, where, limit)
     for c in carriers:
         c["lead_tier"] = "TIER1_NEW"
@@ -786,8 +806,8 @@ def fetch_census_tier2(limit=200):
     today = datetime.now()
     state = get_scrape_state()
     t2_last = state.get("TIER2_RECENT", {}).get("last_add_date")
-    end_cutoff = (today - timedelta(days=90)).strftime("%Y-%m-%d")
-    start_cutoff = (today - timedelta(days=8)).strftime("%Y-%m-%d")
+    end_cutoff = _soql_timestamp(today - timedelta(days=90))
+    start_cutoff = _soql_timestamp(today - timedelta(days=8))
     if t2_last:
         where = (f"status_code='A' AND power_units>='1' AND power_units<='5' "
                  f"AND (email_address IS NOT NULL OR phone IS NOT NULL) "
@@ -811,14 +831,15 @@ def fetch_census_tier2(limit=200):
 
 def fetch_li_bmc91():
     today = datetime.now()
-    start = (today - timedelta(days=2)).strftime("%Y-%m-%d")
+    start = _soql_timestamp(today - timedelta(days=2))
     where = f"filing_date>='{start}' AND insurance_type='BMC-91'"
     log("Fetching L&I BMC-91 filings (early warning)...")
     try:
         resp = fetch_with_retry(LI_ENDPOINT, params={"$where": where, "$limit": 500})
         if resp is None or resp.status_code != 200:
             code = resp.status_code if resp is not None else "no response"
-            log(f"  BMC-91 fetch failed: {code}", "WARNING")
+            body = resp.text[:300] if resp is not None else ""
+            log(f"  BMC-91 fetch failed: {code} — {body}", "WARNING")
             return []
         rows = resp.json()
         usdots = [str(r.get("dot_number", "")).strip() for r in rows if r.get("dot_number")]
