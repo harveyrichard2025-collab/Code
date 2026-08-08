@@ -135,8 +135,9 @@ UCC_PORTALS = {
     "TN": "SKIP",
 }
 TIER2_UCC_STATES = {"NJ", "MD", "MA", "CT", "RI", "NH", "VT", "ME", "AL", "LA", "KY"}
-EXPIRED_STATUSES = ["lapsed", "terminated", "released", "expired", "inactive", "closed"]
+EXPIRED_STATUSES = ["terminated", "released", "lapsed"]
 EXPIRED_LIEN_STATES = ["NY", "VA", "MN", "MO", "WV", "GA", "NC", "OH", "PA", "AR", "ND", "WY", "KS"]
+EXPIRED_LIEN_SEARCH_TERMS = ["LLC", "TRANSPORT", "TRUCKING", "LOGISTICS"]
 
 PLAYWRIGHT_RESTART_EVERY = 15
 
@@ -1061,6 +1062,27 @@ def _clean_company_name(name):
     ).strip()
 
 
+def _detect_lien_status(content, full_name):
+    """Classify UCC search result HTML as NO_LIEN / LIEN_FOUND / UNVERIFIABLE.
+
+    LIEN_FOUND excludes a carrier from outreach entirely, so an ambiguous read
+    defaults to UNVERIFIABLE rather than guessing. A short, suffix-stripped
+    search term (e.g. "ABC" from "ABC Trucking LLC") is too likely to appear
+    incidentally anywhere on the page to trust as a positive match — the
+    detection anchor uses the full company name and requires a minimum length.
+    """
+    content_lower = content.lower()
+    for phrase in ("no records", "no results", "not found", "0 records", "no filings", "no matches", "no data"):
+        if phrase in content_lower:
+            return "NO_LIEN"
+
+    anchor = re.sub(r"[^\w\s]", "", full_name).strip().upper()
+    anchor = anchor[:10] if len(anchor) > 10 else anchor
+    if len(anchor) >= 6 and anchor in content.upper():
+        return "LIEN_FOUND"
+    return "UNVERIFIABLE"
+
+
 def _ucc_florida_post(search_name, full_name):
     try:
         session = _requests_session()
@@ -1070,8 +1092,10 @@ def _ucc_florida_post(search_name, full_name):
         html = resp.text
         vs_match = re.search(r'__VIEWSTATE[^>]*value="([^"]+)"', html)
         ev_match = re.search(r'__EVENTVALIDATION[^>]*value="([^"]+)"', html)
-        vs = vs_match.group(1) if vs_match else ""
-        ev = ev_match.group(1) if ev_match else ""
+        if not vs_match or not ev_match:
+            log("  FL UCC: could not locate postback tokens — page structure may have changed", "WARNING")
+            return "UNVERIFIABLE"
+        vs, ev = vs_match.group(1), ev_match.group(1)
         human_delay("short")
         resp2 = session.post(
             "https://www.floridasecuredtransactionregistry.com/UCCSearch.aspx",
@@ -1082,23 +1106,19 @@ def _ucc_florida_post(search_name, full_name):
         )
         if resp2 is None:
             return "UNVERIFIABLE"
-        content = resp2.text.lower()
-        if any(p in content for p in ("no records", "no results", "0 records")):
-            return "NO_LIEN"
-        if search_name[:5].upper() in resp2.text.upper() or full_name[:5].upper() in resp2.text.upper():
-            return "LIEN_FOUND"
-        return "NO_LIEN"
+        return _detect_lien_status(resp2.text, full_name)
     except Exception as e:
         log(f"  FL UCC error: {str(e)[:60]}", "WARNING")
         return "UNVERIFIABLE"
 
 
-def _ucc_playwright(state, search_name, full_name, proxy):
+def _ucc_portal_search(state, url, search_term, proxy):
+    """Navigate a UCC portal and submit a debtor-name search. Returns the result
+    page HTML, or None if the portal could not be searched (no debtor-name field
+    found, navigation error, proxy failure, etc.) — callers must treat None as
+    UNVERIFIABLE, never as an empty/negative result."""
     from playwright.sync_api import sync_playwright
 
-    url = UCC_PORTALS.get(state)
-    if not url or url in ("FL_API", "SKIP"):
-        return "UNVERIFIABLE"
     browser = None
     ok = False
     try:
@@ -1121,7 +1141,7 @@ def _ucc_playwright(state, search_name, full_name, proxy):
             for sel in selectors:
                 try:
                     page.wait_for_selector(sel, timeout=3000)
-                    human_type(page, sel, search_name)
+                    human_type(page, sel, search_term)
                     filled = True
                     break
                 except Exception:
@@ -1130,7 +1150,7 @@ def _ucc_playwright(state, search_name, full_name, proxy):
             if not filled:
                 context.close()
                 browser.close()
-                return "UNVERIFIABLE"
+                return None
 
             human_delay("think")
             submitted = False
@@ -1149,24 +1169,27 @@ def _ucc_playwright(state, search_name, full_name, proxy):
             context.close()
             browser.close()
             ok = True
-
-            content_lower = content.lower()
-            for phrase in ("no records", "no results", "not found", "0 records", "no filings", "no matches", "no data"):
-                if phrase in content_lower:
-                    return "NO_LIEN"
-            if search_name[:5].upper() in content.upper() or full_name[:5].upper() in content.upper():
-                return "LIEN_FOUND"
-            return "NO_LIEN"
+            return content
     except Exception as e:
-        log(f"  {state} UCC error: {str(e)[:70]}", "WARNING")
-        return "UNVERIFIABLE"
-    finally:
-        if browser is not None and not ok:
+        log(f"  {state} UCC portal search error ({search_term}): {str(e)[:70]}", "WARNING")
+        if browser is not None:
             try:
                 browser.close()
             except Exception:
                 pass
+        return None
+    finally:
         mark_proxy_result(proxy, ok)
+
+
+def _ucc_playwright(state, search_name, full_name, proxy):
+    url = UCC_PORTALS.get(state)
+    if not url or url in ("FL_API", "SKIP"):
+        return "UNVERIFIABLE"
+    content = _ucc_portal_search(state, url, search_name, proxy)
+    if content is None:
+        return "UNVERIFIABLE"
+    return _detect_lien_status(content, full_name)
 
 
 def check_ucc_lien(company_name, formation_state, physical_state=""):
@@ -1298,78 +1321,68 @@ def run_auth_recheck():
 # ═════════════════════════════════════════════════════════════
 # EXPIRED LIEN MODULE
 # ═════════════════════════════════════════════════════════════
-def _search_expired_liens_state(state, url, month_start, month_end):
-    from playwright.sync_api import sync_playwright
-
-    liens = []
-    browser = None
-    try:
-        with sync_playwright() as p:
-            browser, context = launch_browser(p, proxy_url=get_next_proxy())
-            page = context.new_page()
-            page.goto(url, timeout=45000, wait_until="domcontentloaded")
-            human_delay("read")
-            human_mouse_move(page)
-
-            date_selectors = ["input[name*='FromDate']", "input[id*='FromDate']", "input[name*='from_date']",
-                               "input[id*='from']", "input[name*='StartDate']", "input[name*='DateFrom']",
-                               "input[type='date']:first-of-type"]
-            date_filled = False
-            for sel in date_selectors:
-                try:
-                    page.wait_for_selector(sel, timeout=2000)
-                    human_type(page, sel, month_start)
-                    date_filled = True
-                    break
-                except Exception:
-                    continue
-
-            if not date_filled:
-                context.close()
-                browser.close()
-                return []
-
-            end_selectors = ["input[name*='ToDate']", "input[id*='ToDate']", "input[name*='to_date']",
-                              "input[id*='to']", "input[name*='EndDate']", "input[name*='DateTo']"]
-            for sel in end_selectors:
-                try:
-                    page.wait_for_selector(sel, timeout=2000)
-                    human_type(page, sel, month_end)
-                    break
-                except Exception:
-                    continue
-
-            human_delay("think")
-            for sel in ("input[type='submit']", "button[type='submit']", "button:has-text('Search')"):
-                try:
-                    page.click(sel)
-                    break
-                except Exception:
-                    continue
-
-            page.wait_for_load_state("networkidle", timeout=45000)
-            content = page.content()
-            context.close()
-            browser.close()
-            liens = _parse_expired_liens_from_html(content, state, month_start)
-    except Exception as e:
-        log(f"  {state} expired lien search error: {str(e)[:70]}", "WARNING")
-        if browser is not None:
+def _extract_date_from_text(text):
+    """Best-effort date extraction from a table row's plain text. Tries the
+    common formats state UCC portals render (ISO, US slash, US dash)."""
+    patterns = [
+        (r"\b(\d{4})-(\d{1,2})-(\d{1,2})\b", "%Y-%m-%d"),
+        (r"\b(\d{1,2})/(\d{1,2})/(\d{4})\b", "%m/%d/%Y"),
+        (r"\b(\d{1,2})-(\d{1,2})-(\d{4})\b", "%m-%d-%Y"),
+        (r"\b(\d{1,2})/(\d{1,2})/(\d{2})\b", "%m/%d/%y"),
+    ]
+    for pattern, fmt in patterns:
+        m = re.search(pattern, text)
+        if m:
             try:
-                browser.close()
-            except Exception:
-                pass
+                return datetime.strptime(m.group(0), fmt).date()
+            except ValueError:
+                continue
+    return None
+
+
+def _search_expired_liens_state(state, url, month_start, month_end):
+    """Broad debtor-name search using common trucking keywords, since most state
+    UCC portals expose name search on the landing page but not a date-range
+    filter. Returns a de-duplicated list of qualifying liens (status +
+    in-range filing date extracted per-row), or None if the portal could not
+    be searched at all with ANY keyword — callers must treat None as
+    UNVERIFIABLE for this state, never as a silent empty result."""
+    month_start_d = datetime.strptime(month_start, "%Y-%m-%d").date()
+    month_end_d = datetime.strptime(month_end, "%Y-%m-%d").date()
+
+    any_success = False
+    seen = set()
+    liens = []
+    for term in EXPIRED_LIEN_SEARCH_TERMS:
+        proxy = get_next_proxy()
+        content = _ucc_portal_search(state, url, term, proxy)
+        if content is None:
+            continue
+        any_success = True
+        for lead in _parse_expired_liens_from_html(content, state, month_start_d, month_end_d):
+            key = lead["company_name"].upper()
+            if key in seen:
+                continue
+            seen.add(key)
+            liens.append(lead)
+        human_delay("medium")
+
+    if not any_success:
+        log(f"  {state}: UNVERIFIABLE — portal could not be searched with any keyword", "WARNING")
+        return None
     return liens
 
 
-def _parse_expired_liens_from_html(html, state, filing_month):
+def _parse_expired_liens_from_html(html, state, month_start_d, month_end_d):
     liens = []
     rows = re.findall(r"<tr[^>]*>(.*?)</tr>", html, re.IGNORECASE | re.DOTALL)
     for row in rows:
-        row_lower = row.lower()
+        row_text = re.sub(r"<[^>]+>", " ", row)
+        row_lower = row_text.lower()
         status_found = next((s.upper() for s in EXPIRED_STATUSES if s in row_lower), None)
         if not status_found or ("active" in row_lower and "inactive" not in row_lower):
             continue
+
         name_match = re.search(
             r"<td[^>]*>([A-Z][A-Z0-9\s&',\.\-]{4,60}(?:LLC|INC|CORP|LTD|CO|TRUCKING|TRANSPORT|LOGISTICS)\.?)\s*</td>",
             row, re.IGNORECASE,
@@ -1380,8 +1393,16 @@ def _parse_expired_liens_from_html(html, state, filing_month):
         skip_kw = ("BANK", "FINANCIAL", "CREDIT", "INSURANCE", "REAL ESTATE", "MEDICAL", "DENTAL", "RESTAURANT", "FARM EQUIPMENT")
         if any(kw in company_name.upper() for kw in skip_kw):
             continue
+
+        # No server-side date filter was applied (broad keyword search), so the
+        # row's own filing date must be extracted and checked against the
+        # target month — never assume the requested month applies.
+        filing_date = _extract_date_from_text(row_text)
+        if not filing_date or not (month_start_d <= filing_date < month_end_d):
+            continue
+
         liens.append({"company_name": company_name, "lien_status": status_found,
-                       "lien_state": state, "lien_filing_date": filing_month})
+                       "lien_state": state, "lien_filing_date": filing_date.strftime("%Y-%m-%d")})
     return liens
 
 
@@ -1462,6 +1483,7 @@ def run_expired_liens(limit=100):
 
     session_id = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
     total_found = total_saved = 0
+    unverifiable_states = []
 
     for state in EXPIRED_LIEN_STATES:
         if total_saved >= limit:
@@ -1471,6 +1493,9 @@ def run_expired_liens(limit=100):
             continue
         log(f"  Searching {state} for {current_month} expired liens...")
         leads = _search_expired_liens_state(state, url, month_start, month_end)
+        if leads is None:
+            unverifiable_states.append(state)
+            continue
         total_found += len(leads)
 
         for lead in leads:
@@ -1490,6 +1515,8 @@ def run_expired_liens(limit=100):
     log("=" * 55)
     log(f"EXPIRED LIEN MODULE COMPLETE — month:{current_month} found:{total_found} "
         f"saved:{total_saved} next_month:{next_month}")
+    if unverifiable_states:
+        log(f"  UNVERIFIABLE this run: {', '.join(unverifiable_states)}", "WARNING")
     log("=" * 55)
     return total_saved
 
