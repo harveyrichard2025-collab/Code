@@ -19,7 +19,7 @@ from urllib.parse import urlparse
 
 import requests
 
-os.environ.setdefault("PLAYWRIGHT_BROWSERS_PATH", "/opt/pw-browsers")
+os.environ.setdefault("PLAYWRIGHT_BROWSERS_PATH", "/root/.cache/ms-playwright")
 logging.getLogger("playwright").setLevel(logging.ERROR)
 
 # ═════════════════════════════════════════════════════════════
@@ -701,7 +701,7 @@ def launch_browser(p, proxy_url=None):
     )
     if proxy_url:
         launch_kwargs["proxy"] = parse_proxy(proxy_url)
-        context_kwargs["proxy"] = {"server": proxy_url}
+        context_kwargs["proxy"] = parse_proxy(proxy_url)
     browser = p.chromium.launch(**launch_kwargs)
     context = browser.new_context(**context_kwargs)
     return browser, context
