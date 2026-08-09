@@ -753,31 +753,6 @@ def _pick(available, *candidates):
     return None
 
 
-def _discover_carrier_col_map(endpoint):
-    """Discover carrier-dataset column names and return a mapping dict."""
-    cols = _discover_schema(endpoint)
-    if cols is None:
-        return None
-    cm = {
-        "dot":    _pick(cols, "dot_number", "usdot_number", "usdot"),
-        "name":   _pick(cols, "legal_name"),
-        "dba":    _pick(cols, "dba_name"),
-        "phone":  _pick(cols, "phone", "telephone"),
-        "email":  _pick(cols, "email_address"),
-        "street": _pick(cols, "phy_street"),
-        "city":   _pick(cols, "phy_city"),
-        "state":  _pick(cols, "phy_state"),
-        "zip":    _pick(cols, "phy_zip"),
-        "date":   _pick(cols, "add_date", "created_dt", "registration_date"),
-        "status": _pick(cols, "status_code", "carrier_operation"),
-        "power":  _pick(cols, "power_units", "nbr_power_unit"),
-        "dpfx":   _pick(cols, "docket1prefix"),
-        "dnum":   _pick(cols, "docket1", "docket_number"),
-    }
-    log(f"  Mapped columns: dot={cm['dot']}, power={cm['power']}, "
-        f"phone={cm['phone']}, date={cm['date']}, status={cm['status']}")
-    return cm
-
 
 def _row_to_carrier(row, tier, col_map=None):
     cm = col_map or CENSUS_COL_MAP
@@ -946,27 +921,9 @@ def fetch_census_tier2(limit=200):
 
 
 def fetch_li_bmc91():
-    cols = _discover_schema(LI_ENDPOINT)
-
-    c_date = _pick(cols, "filing_date", "eff_date", "effective_date",
-                   "form_date", "posted_date", "received_date")
-    c_type = _pick(cols, "insurance_type", "form_type", "ins_type", "type")
-    c_dot = _pick(cols, "dot_number", "usdot_number", "usdot", "docket_number")
-
-    if cols is not None:
-        log(f"  BMC-91 columns: date={c_date}, type={c_type}, dot={c_dot}")
-
-    if not c_date or not c_dot:
-        log(f"  BMC-91: required columns missing (date={c_date}, dot={c_dot}) — skipping", "WARNING")
-        return []
-
     today = datetime.now()
     start = _soql_timestamp(today - timedelta(days=2))
-
-    where_parts = [f"{c_date}>='{start}'"]
-    if c_type:
-        where_parts.append(f"{c_type}='BMC-91'")
-    where = " AND ".join(where_parts)
+    where = f"effective_date>='{start}' AND ins_type_code='BMC-91'"
 
     log("Fetching L&I BMC-91 filings (early warning)...")
     try:
@@ -977,7 +934,7 @@ def fetch_li_bmc91():
             log(f"  BMC-91 fetch failed: {code} — {body}", "WARNING")
             return []
         rows = resp.json()
-        usdots = [str(r.get(c_dot, "")).strip() for r in rows if r.get(c_dot)]
+        usdots = [str(r.get("usdot_number", "")).strip() for r in rows if r.get("usdot_number")]
         log(f"  BMC-91: {len(usdots)} recent insurance filings")
         return usdots
     except Exception as e:
