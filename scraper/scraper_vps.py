@@ -710,32 +710,99 @@ def launch_browser(p, proxy_url=None):
 # ═════════════════════════════════════════════════════════════
 # DOT API FETCH — MOTUS (T1) / CENSUS (T2) / L&I BMC-91
 # ═════════════════════════════════════════════════════════════
-FETCH_FIELDS = ("dot_number,legal_name,dba_name,phone,email_address,phy_street,phy_city,"
-                "phy_state,phy_zip,add_date,status_code,power_units,docket1prefix,docket1")
+CENSUS_FIELDS = ("dot_number,legal_name,dba_name,phone,email_address,phy_street,phy_city,"
+                 "phy_state,phy_zip,add_date,status_code,power_units,docket1prefix,docket1")
+
+CENSUS_COL_MAP = {
+    "dot": "dot_number", "name": "legal_name", "dba": "dba_name",
+    "phone": "phone", "email": "email_address",
+    "street": "phy_street", "city": "phy_city", "state": "phy_state", "zip": "phy_zip",
+    "date": "add_date", "status": "status_code", "power": "power_units",
+    "dpfx": "docket1prefix", "dnum": "docket1",
+}
+
+_schema_cache = {}
 
 
-def _row_to_carrier(row, tier):
-    usdot = str(row.get("dot_number", "")).strip()
+def _discover_schema(endpoint):
+    """Fetch one row from a Socrata dataset to discover its column names."""
+    if endpoint in _schema_cache:
+        return _schema_cache[endpoint]
+    resp = fetch_with_retry(endpoint, params={"$limit": 1}, timeout=15)
+    if resp is None or resp.status_code != 200:
+        log(f"  Schema discovery failed for {endpoint.split('/')[-1]}: "
+            f"{resp.status_code if resp else 'no response'}", "WARNING")
+        return None
+    rows = resp.json()
+    if not rows:
+        log(f"  Schema discovery: no data in {endpoint.split('/')[-1]}", "WARNING")
+        return None
+    cols = set(rows[0].keys())
+    _schema_cache[endpoint] = cols
+    log(f"  Discovered columns in {endpoint.split('/')[-1]}: {sorted(cols)}")
+    return cols
+
+
+def _pick(available, *candidates):
+    """Return the first candidate column name that exists in the available set."""
+    if available is None:
+        return candidates[0] if candidates else None
+    for c in candidates:
+        if c in available:
+            return c
+    return None
+
+
+def _discover_carrier_col_map(endpoint):
+    """Discover carrier-dataset column names and return a mapping dict."""
+    cols = _discover_schema(endpoint)
+    if cols is None:
+        return None
+    cm = {
+        "dot":    _pick(cols, "dot_number", "usdot_number", "usdot"),
+        "name":   _pick(cols, "legal_name"),
+        "dba":    _pick(cols, "dba_name"),
+        "phone":  _pick(cols, "phone", "telephone"),
+        "email":  _pick(cols, "email_address"),
+        "street": _pick(cols, "phy_street"),
+        "city":   _pick(cols, "phy_city"),
+        "state":  _pick(cols, "phy_state"),
+        "zip":    _pick(cols, "phy_zip"),
+        "date":   _pick(cols, "add_date", "created_dt", "registration_date"),
+        "status": _pick(cols, "status_code", "carrier_operation"),
+        "power":  _pick(cols, "power_units", "nbr_power_unit"),
+        "dpfx":   _pick(cols, "docket1prefix"),
+        "dnum":   _pick(cols, "docket1", "docket_number"),
+    }
+    log(f"  Mapped columns: dot={cm['dot']}, power={cm['power']}, "
+        f"phone={cm['phone']}, date={cm['date']}, status={cm['status']}")
+    return cm
+
+
+def _row_to_carrier(row, tier, col_map=None):
+    cm = col_map or CENSUS_COL_MAP
+    usdot = str(row.get(cm.get("dot") or "dot_number", "")).strip()
     if not usdot:
         return None
     try:
-        power_units = int(str(row.get("power_units", "0")).strip() or "0")
+        power_units = int(str(row.get(cm.get("power") or "power_units", "0")).strip() or "0")
     except (ValueError, TypeError):
         power_units = 0
     if not (1 <= power_units <= 5):
         return None
-    phone = str(row.get("phone", "")).strip()
-    email = str(row.get("email_address", "")).strip().lower()
+    phone = str(row.get(cm.get("phone") or "phone", "")).strip()
+    email = str(row.get(cm.get("email") or "email_address", "")).strip().lower()
     if not phone and not (email and "@" in email):
         return None
-    add_date_str = str(row.get("add_date", "")).strip()[:10].replace("-", "")
+    add_date_str = str(row.get(cm.get("date") or "add_date", "")).strip()[:10].replace("-", "")
     add_date_display = f"{add_date_str[:4]}-{add_date_str[4:6]}-{add_date_str[6:]}" if len(add_date_str) == 8 else add_date_str
-    mc_prefix = str(row.get("docket1prefix", "")).strip()
-    mc_num = str(row.get("docket1", "")).strip()
-    phy_state = str(row.get("phy_state", "")).strip().upper()
-    name = str(row.get("legal_name", "") or row.get("dba_name", "")).strip()
-    street = str(row.get("phy_street", "")).strip()
-    city = str(row.get("phy_city", "")).strip()
+    mc_prefix = str(row.get(cm.get("dpfx") or "", "")).strip() if cm.get("dpfx") else ""
+    mc_num = str(row.get(cm.get("dnum") or "", "")).strip() if cm.get("dnum") else ""
+    phy_state = str(row.get(cm.get("state") or "phy_state", "")).strip().upper()
+    name = str(row.get(cm.get("name") or "legal_name", "") or
+               row.get(cm.get("dba") or "dba_name", "")).strip()
+    street = str(row.get(cm.get("street") or "phy_street", "")).strip()
+    city = str(row.get(cm.get("city") or "phy_city", "")).strip()
     return {
         "usdot": usdot, "company_name": name,
         "mc_number": f"{mc_prefix}-{mc_num}" if mc_prefix and mc_num else "",
@@ -754,14 +821,16 @@ def _soql_timestamp(d):
     return d.strftime("%Y-%m-%dT00:00:00.000")
 
 
-def _fetch_dot_dataset(endpoint, where, limit, order="add_date DESC"):
+def _fetch_dot_dataset(endpoint, where, limit, order="add_date DESC",
+                       select_fields=None, col_map=None):
     carriers, offset, page_size = [], 0, 1000
     session = _requests_session()
+    fields = select_fields or CENSUS_FIELDS
     for _ in range(10):
         if len(carriers) >= limit:
             break
         params = {"$limit": page_size, "$offset": offset, "$where": where,
-                   "$order": order, "$select": FETCH_FIELDS}
+                   "$order": order, "$select": fields}
         resp = fetch_with_retry(endpoint, params=params, session=session)
         if resp is None or resp.status_code != 200:
             code = resp.status_code if resp is not None else "no response"
@@ -774,7 +843,7 @@ def _fetch_dot_dataset(endpoint, where, limit, order="add_date DESC"):
         for row in rows:
             if len(carriers) >= limit:
                 break
-            carrier = _row_to_carrier(row, None)
+            carrier = _row_to_carrier(row, None, col_map=col_map)
             if carrier and not usdot_exists(carrier["usdot"]):
                 carriers.append(carrier)
         offset += page_size
@@ -785,17 +854,41 @@ def _fetch_dot_dataset(endpoint, where, limit, order="add_date DESC"):
 
 
 def fetch_motus_tier1(limit=200):
+    cm = _discover_carrier_col_map(MOTUS_ENDPOINT)
+    if cm is None:
+        log("  MOTUS T1: schema discovery failed — falling back to Census column names", "WARNING")
+        cm = CENSUS_COL_MAP
+    elif not cm.get("dot"):
+        log("  MOTUS T1: no DOT number column found in dataset — skipping", "ERROR")
+        return []
+
     today = datetime.now()
     start_d = today - timedelta(days=7)
     end_d = today - timedelta(days=2)
     start, end = _soql_timestamp(start_d), _soql_timestamp(end_d)
-    # power_units is numeric on nakq-58th — quoting it as a string ('1'..'5')
-    # is a SoQL type-mismatch that Socrata rejects with HTTP 400.
-    where = (f"status_code='A' AND power_units>=1 AND power_units<=5 "
-             f"AND (email_address IS NOT NULL OR phone IS NOT NULL) "
-             f"AND add_date>='{start}' AND add_date<'{end}'")
+
+    where_parts = []
+    if cm.get("status"):
+        where_parts.append(f"{cm['status']}='A'")
+    if cm.get("power"):
+        where_parts.append(f"{cm['power']}>=1 AND {cm['power']}<=5")
+    contact_parts = []
+    if cm.get("email"):
+        contact_parts.append(f"{cm['email']} IS NOT NULL")
+    if cm.get("phone"):
+        contact_parts.append(f"{cm['phone']} IS NOT NULL")
+    if contact_parts:
+        where_parts.append(f"({' OR '.join(contact_parts)})")
+    if cm.get("date"):
+        where_parts.append(f"{cm['date']}>='{start}' AND {cm['date']}<'{end}'")
+    where = " AND ".join(where_parts)
+
+    select_fields = ",".join(v for v in cm.values() if v)
+    order = f"{cm['date']} DESC" if cm.get("date") else "add_date DESC"
+
     log(f"Fetching MOTUS T1 ({start_d.date()} to {end_d.date()}), target {limit}...")
-    carriers = _fetch_dot_dataset(MOTUS_ENDPOINT, where, limit)
+    carriers = _fetch_dot_dataset(MOTUS_ENDPOINT, where, limit, order=order,
+                                   select_fields=select_fields, col_map=cm)
     for c in carriers:
         c["lead_tier"] = "TIER1_NEW"
     log(f"  MOTUS T1: {len(carriers)} qualifying carriers")
@@ -818,7 +911,7 @@ def fetch_census_tier2(limit=200):
                  f"AND (email_address IS NOT NULL OR phone IS NOT NULL) "
                  f"AND add_date>='{end_cutoff}' AND add_date<'{start_cutoff}'")
         log(f"Fetching CENSUS T2 (first run, 8-90 days), target {limit}...")
-    carriers = _fetch_dot_dataset(CENSUS_ENDPOINT, where, limit)
+    carriers = _fetch_dot_dataset(CENSUS_ENDPOINT, where, limit, col_map=CENSUS_COL_MAP)
     for c in carriers:
         c["lead_tier"] = "TIER2_RECENT"
     if carriers:
@@ -830,9 +923,28 @@ def fetch_census_tier2(limit=200):
 
 
 def fetch_li_bmc91():
+    cols = _discover_schema(LI_ENDPOINT)
+
+    c_date = _pick(cols, "filing_date", "eff_date", "effective_date",
+                   "form_date", "posted_date", "received_date")
+    c_type = _pick(cols, "insurance_type", "form_type", "ins_type", "type")
+    c_dot = _pick(cols, "dot_number", "usdot_number", "usdot", "docket_number")
+
+    if cols is not None:
+        log(f"  BMC-91 columns: date={c_date}, type={c_type}, dot={c_dot}")
+
+    if not c_date or not c_dot:
+        log(f"  BMC-91: required columns missing (date={c_date}, dot={c_dot}) — skipping", "WARNING")
+        return []
+
     today = datetime.now()
     start = _soql_timestamp(today - timedelta(days=2))
-    where = f"filing_date>='{start}' AND insurance_type='BMC-91'"
+
+    where_parts = [f"{c_date}>='{start}'"]
+    if c_type:
+        where_parts.append(f"{c_type}='BMC-91'")
+    where = " AND ".join(where_parts)
+
     log("Fetching L&I BMC-91 filings (early warning)...")
     try:
         resp = fetch_with_retry(LI_ENDPOINT, params={"$where": where, "$limit": 500})
@@ -842,7 +954,7 @@ def fetch_li_bmc91():
             log(f"  BMC-91 fetch failed: {code} — {body}", "WARNING")
             return []
         rows = resp.json()
-        usdots = [str(r.get("dot_number", "")).strip() for r in rows if r.get("dot_number")]
+        usdots = [str(r.get(c_dot, "")).strip() for r in rows if r.get(c_dot)]
         log(f"  BMC-91: {len(usdots)} recent insurance filings")
         return usdots
     except Exception as e:
@@ -854,14 +966,20 @@ def fetch_boc3_filings():
     if not BOC3_ENDPOINT:
         log("  BOC-3 dataset endpoint not configured — skipping BOC3_FILED signal.", "WARNING")
         return []
+    cols = _discover_schema(BOC3_ENDPOINT)
+    c_date = _pick(cols, "filing_date", "eff_date", "effective_date", "form_date")
+    c_dot = _pick(cols, "dot_number", "usdot_number", "usdot")
+    if not c_date or not c_dot:
+        log(f"  BOC-3: required columns missing (date={c_date}, dot={c_dot}) — skipping", "WARNING")
+        return []
     try:
         today = datetime.now()
-        start = (today - timedelta(days=3)).strftime("%Y-%m-%d")
-        resp = fetch_with_retry(BOC3_ENDPOINT, params={"$where": f"filing_date>='{start}'", "$limit": 500})
+        start = _soql_timestamp(today - timedelta(days=3))
+        resp = fetch_with_retry(BOC3_ENDPOINT, params={"$where": f"{c_date}>='{start}'", "$limit": 500})
         if resp is None or resp.status_code != 200:
             return []
         rows = resp.json()
-        return [str(r.get("dot_number", "")).strip() for r in rows if r.get("dot_number")]
+        return [str(r.get(c_dot, "")).strip() for r in rows if r.get(c_dot)]
     except Exception as e:
         log(f"  BOC-3 fetch error: {e}", "WARNING")
         return []
