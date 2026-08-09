@@ -853,45 +853,68 @@ def _fetch_dot_dataset(endpoint, where, limit, order="add_date DESC",
     return carriers
 
 
-def fetch_motus_tier1(limit=200):
-    cm = _discover_carrier_col_map(MOTUS_ENDPOINT)
-    if cm is None:
-        log("  MOTUS T1: schema discovery failed — falling back to Census column names", "WARNING")
-        cm = CENSUS_COL_MAP
-    elif not cm.get("dot"):
-        log("  MOTUS T1: no DOT number column found in dataset — skipping", "ERROR")
-        return []
+def _crossref_motus_authority(usdots):
+    """Batch-check USDOT numbers against MOTUS (nakq-58th) for op_auth_status.
 
+    MOTUS is an operating-authority dataset (not a carrier census), so it is
+    used only to cross-reference authority status, never as the primary
+    carrier source.  Returns {usdot_str: op_auth_status_str}.
+    """
+    if not usdots:
+        return {}
+    result = {}
+    session = _requests_session()
+    batch_size = 50
+    for i in range(0, len(usdots), batch_size):
+        batch = usdots[i:i + batch_size]
+        usdot_list = ",".join(f"'{u}'" for u in batch)
+        params = {
+            "$where": f"usdot_number in({usdot_list})",
+            "$select": "usdot_number,op_auth_status,op_auth_type,docket_number",
+            "$limit": len(batch),
+        }
+        resp = fetch_with_retry(MOTUS_ENDPOINT, params=params, session=session)
+        if resp and resp.status_code == 200:
+            for row in resp.json():
+                dot = str(row.get("usdot_number", "")).strip()
+                status = str(row.get("op_auth_status", "")).strip().upper()
+                if dot:
+                    result[dot] = status
+        if i + batch_size < len(usdots):
+            human_delay("short")
+    log(f"  MOTUS authority cross-ref: {len(result)}/{len(usdots)} carriers matched")
+    return result
+
+
+def fetch_motus_tier1(limit=200):
+    """T1: Fresh carriers from Census (2-7 days), cross-referenced with MOTUS
+    for operating authority status.  MOTUS (nakq-58th) is an authority dataset,
+    not a carrier census — carrier data comes from Census (az4n-8mr2)."""
     today = datetime.now()
     start_d = today - timedelta(days=7)
     end_d = today - timedelta(days=2)
     start, end = _soql_timestamp(start_d), _soql_timestamp(end_d)
+    where = (f"status_code='A' AND power_units>=1 AND power_units<=5 "
+             f"AND (email_address IS NOT NULL OR phone IS NOT NULL) "
+             f"AND add_date>='{start}' AND add_date<'{end}'")
+    log(f"Fetching T1 from Census ({start_d.date()} to {end_d.date()}), target {limit}...")
+    carriers = _fetch_dot_dataset(CENSUS_ENDPOINT, where, limit, col_map=CENSUS_COL_MAP)
 
-    where_parts = []
-    if cm.get("status"):
-        where_parts.append(f"{cm['status']}='A'")
-    if cm.get("power"):
-        where_parts.append(f"{cm['power']}>=1 AND {cm['power']}<=5")
-    contact_parts = []
-    if cm.get("email"):
-        contact_parts.append(f"{cm['email']} IS NOT NULL")
-    if cm.get("phone"):
-        contact_parts.append(f"{cm['phone']} IS NOT NULL")
-    if contact_parts:
-        where_parts.append(f"({' OR '.join(contact_parts)})")
-    if cm.get("date"):
-        where_parts.append(f"{cm['date']}>='{start}' AND {cm['date']}<'{end}'")
-    where = " AND ".join(where_parts)
+    if carriers:
+        usdots = [c["usdot"] for c in carriers if c.get("usdot")]
+        auth_map = _crossref_motus_authority(usdots)
+        for c in carriers:
+            motus_status = auth_map.get(c["usdot"], "")
+            if motus_status:
+                if "ACTIVE" in motus_status or "AUTHORIZED" in motus_status:
+                    c["property_authority"] = "ACTIVE"
+                    c["early_warning_signal"] = "MOTUS_AUTH_ACTIVE"
+                elif "PENDING" in motus_status:
+                    c["property_authority"] = "PENDING"
 
-    select_fields = ",".join(v for v in cm.values() if v)
-    order = f"{cm['date']} DESC" if cm.get("date") else "add_date DESC"
-
-    log(f"Fetching MOTUS T1 ({start_d.date()} to {end_d.date()}), target {limit}...")
-    carriers = _fetch_dot_dataset(MOTUS_ENDPOINT, where, limit, order=order,
-                                   select_fields=select_fields, col_map=cm)
     for c in carriers:
         c["lead_tier"] = "TIER1_NEW"
-    log(f"  MOTUS T1: {len(carriers)} qualifying carriers")
+    log(f"  T1: {len(carriers)} qualifying carriers")
     return carriers
 
 
@@ -902,12 +925,12 @@ def fetch_census_tier2(limit=200):
     end_cutoff = _soql_timestamp(today - timedelta(days=90))
     start_cutoff = _soql_timestamp(today - timedelta(days=8))
     if t2_last:
-        where = (f"status_code='A' AND power_units>='1' AND power_units<='5' "
+        where = (f"status_code='A' AND power_units>=1 AND power_units<=5 "
                  f"AND (email_address IS NOT NULL OR phone IS NOT NULL) "
                  f"AND add_date<'{t2_last}' AND add_date>='{end_cutoff}'")
         log(f"Fetching CENSUS T2 (continuing before {t2_last}), target {limit}...")
     else:
-        where = (f"status_code='A' AND power_units>='1' AND power_units<='5' "
+        where = (f"status_code='A' AND power_units>=1 AND power_units<=5 "
                  f"AND (email_address IS NOT NULL OR phone IS NOT NULL) "
                  f"AND add_date>='{end_cutoff}' AND add_date<'{start_cutoff}'")
         log(f"Fetching CENSUS T2 (first run, 8-90 days), target {limit}...")
