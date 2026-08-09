@@ -62,6 +62,26 @@ PROXIES = [
 _proxy_index = 0
 proxy_failures = {p: 0 for p in PROXIES}
 
+
+def _validate_proxies():
+    """Validate proxy list at startup. Exit if placeholders detected or format invalid."""
+    for proxy in PROXIES:
+        for placeholder in ("USER", "PASS", "PORT"):
+            if placeholder in proxy:
+                print(f"FATAL: PROXIES list contains placeholder text '{placeholder}' in: {proxy}", file=sys.stderr)
+                print("Replace placeholder proxy URLs with real Webshare credentials before running.", file=sys.stderr)
+                sys.exit(1)
+        u = urlparse(proxy)
+        if not u.hostname:
+            print(f"FATAL: Proxy URL has no hostname: {proxy}", file=sys.stderr)
+            sys.exit(1)
+        if u.port is None:
+            print(f"FATAL: Proxy URL has no port: {proxy}", file=sys.stderr)
+            sys.exit(1)
+        if not isinstance(u.port, int) or u.port < 1 or u.port > 65535:
+            print(f"FATAL: Proxy URL has invalid port ({u.port}): {proxy}", file=sys.stderr)
+            sys.exit(1)
+
 # ═════════════════════════════════════════════════════════════
 # LOGGING
 # ═════════════════════════════════════════════════════════════
@@ -675,7 +695,7 @@ def human_mouse_move(page):
         pass
 
 
-def launch_browser(p, proxy_url=None):
+def launch_browser(p, proxy_url=None, ignore_cert_errors=False):
     """Launch a Chromium browser. Caller MUST call browser.close() explicitly.
 
     Proxy is set at BOTH launch() and new_context() — Chromium does not
@@ -684,14 +704,17 @@ def launch_browser(p, proxy_url=None):
     silently going out on the VPS's direct IP with only the launch-level
     setting. SAFER/DOT calls pass proxy_url=None and stay unaffected.
     """
+    chromium_args = [
+        "--disable-blink-features=AutomationControlled",
+        "--no-sandbox",
+        "--disable-dev-shm-usage",
+        "--disable-gpu",
+    ]
+    if ignore_cert_errors:
+        chromium_args.append("--ignore-certificate-errors")
     launch_kwargs = dict(
         headless=True,
-        args=[
-            "--disable-blink-features=AutomationControlled",
-            "--no-sandbox",
-            "--disable-dev-shm-usage",
-            "--disable-gpu",
-        ],
+        args=chromium_args,
     )
     context_kwargs = dict(
         user_agent=random.choice(USER_AGENTS),
@@ -1242,7 +1265,7 @@ def _ucc_portal_search(state, url, search_term, proxy):
     ok = False
     try:
         with sync_playwright() as p:
-            browser, context = launch_browser(p, proxy_url=proxy)
+            browser, context = launch_browser(p, proxy_url=proxy, ignore_cert_errors=(state == "PA"))
             page = context.new_page()
             page.goto(url, timeout=45000, wait_until="domcontentloaded")
             human_delay("read")
@@ -1810,6 +1833,7 @@ def main():
     args = parser.parse_args()
 
     init_db()
+    _validate_proxies()
 
     if args.stats:
         print_stats()
