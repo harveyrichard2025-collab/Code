@@ -15,8 +15,6 @@ import sys
 import time
 from datetime import datetime, timedelta
 from logging.handlers import RotatingFileHandler
-from urllib.parse import urlparse
-
 import requests
 
 os.environ.setdefault("PLAYWRIGHT_BROWSERS_PATH", "/root/.cache/ms-playwright")
@@ -47,40 +45,47 @@ EMAIL_FROM      = "harveyrichard2025@gmail.com"
 # ═════════════════════════════════════════════════════════════
 # WEBSHARE PROXIES — UCC portals only, never SAFER/DOT API
 # ═════════════════════════════════════════════════════════════
-PROXIES = [
-    "http://USER:PASS@proxy1.webshare.io:PORT",
-    "http://USER:PASS@proxy2.webshare.io:PORT",
-    "http://USER:PASS@proxy3.webshare.io:PORT",
-    "http://USER:PASS@proxy4.webshare.io:PORT",
-    "http://USER:PASS@proxy5.webshare.io:PORT",
-    "http://USER:PASS@proxy6.webshare.io:PORT",
-    "http://USER:PASS@proxy7.webshare.io:PORT",
-    "http://USER:PASS@proxy8.webshare.io:PORT",
-    "http://USER:PASS@proxy9.webshare.io:PORT",
-    "http://USER:PASS@proxy10.webshare.io:PORT",
+_RAW_PROXIES = [
+    "fzxjsoui:tktu2b9uv8rm@31.56.127.193:7684",
+    "fzxjsoui:tktu2b9uv8rm@198.23.243.226:6361",
+    "fzxjsoui:tktu2b9uv8rm@38.154.185.97:6370",
+    "fzxjsoui:tktu2b9uv8rm@191.96.254.138:6185",
 ]
+
+
+def _parse_proxy(raw):
+    """Split user:pass@ip:port into Playwright proxy dict."""
+    user_pass, host_port = raw.split("@", 1)
+    username, password = user_pass.split(":", 1)
+    host, port_str = host_port.rsplit(":", 1)
+    try:
+        port = int(port_str)
+    except ValueError:
+        raise ValueError(f"Invalid proxy port: {port_str} in {raw}")
+    if port < 1 or port > 65535:
+        raise ValueError(f"Proxy port out of range: {port} in {raw}")
+    return {
+        "server": f"http://{host}:{port_str}",
+        "username": username,
+        "password": password,
+    }
+
+
+PROXIES = [_parse_proxy(r) for r in _RAW_PROXIES]
 _proxy_index = 0
-proxy_failures = {p: 0 for p in PROXIES}
+_proxy_failures = {}
 
 
 def _validate_proxies():
-    """Validate proxy list at startup. Exit if placeholders detected or format invalid."""
-    for proxy in PROXIES:
-        for placeholder in ("USER", "PASS", "PORT"):
-            if placeholder in proxy:
-                print(f"FATAL: PROXIES list contains placeholder text '{placeholder}' in: {proxy}", file=sys.stderr)
-                print("Replace placeholder proxy URLs with real Webshare credentials before running.", file=sys.stderr)
+    """Abort early if proxy credentials are still placeholders."""
+    placeholder_keywords = ["USER", "PASS", "PORT", "your_", "example"]
+    for raw in _RAW_PROXIES:
+        for kw in placeholder_keywords:
+            if kw in raw:
+                print(f"FATAL: Proxy contains placeholder text '{kw}': {raw}", file=sys.stderr)
+                print("Update _RAW_PROXIES in scraper_vps.py with real Webshare credentials.", file=sys.stderr)
                 sys.exit(1)
-        u = urlparse(proxy)
-        if not u.hostname:
-            print(f"FATAL: Proxy URL has no hostname: {proxy}", file=sys.stderr)
-            sys.exit(1)
-        if u.port is None:
-            print(f"FATAL: Proxy URL has no port: {proxy}", file=sys.stderr)
-            sys.exit(1)
-        if not isinstance(u.port, int) or u.port < 1 or u.port > 65535:
-            print(f"FATAL: Proxy URL has invalid port ({u.port}): {proxy}", file=sys.stderr)
-            sys.exit(1)
+    log(f"Proxy validation passed: {len(PROXIES)} proxies configured.")
 
 # ═════════════════════════════════════════════════════════════
 # LOGGING
@@ -155,11 +160,11 @@ UCC_PORTALS = {
     "TN": "SKIP",
 }
 TIER2_UCC_STATES = {"NJ", "MD", "MA", "CT", "RI", "NH", "VT", "ME", "AL", "LA", "KY"}
-EXPIRED_STATUSES = ["terminated", "released", "lapsed"]
+EXPIRED_STATUSES = ["terminated", "released", "lapsed", "discharged"]
 EXPIRED_LIEN_STATES = ["NY", "VA", "MN", "MO", "WV", "GA", "NC", "OH", "PA", "AR", "ND", "WY", "KS"]
-EXPIRED_LIEN_SEARCH_TERMS = ["LLC", "TRANSPORT", "TRUCKING", "LOGISTICS"]
+EXPIRED_LIEN_SEARCH_TERMS = ["LLC", "TRANSPORT", "TRUCKING", "LOGISTICS", "FREIGHT"]
 
-PLAYWRIGHT_RESTART_EVERY = 15
+PLAYWRIGHT_RESTART_EVERY = 10
 
 
 # ═════════════════════════════════════════════════════════════
@@ -567,31 +572,32 @@ def advance_expired_lien_month():
 # ═════════════════════════════════════════════════════════════
 def get_next_proxy():
     global _proxy_index
+    if not PROXIES:
+        return None, None
     attempts = 0
     while attempts < len(PROXIES):
-        proxy = PROXIES[_proxy_index % len(PROXIES)]
+        idx = _proxy_index % len(PROXIES)
         _proxy_index += 1
         attempts += 1
-        if proxy_failures.get(proxy, 0) < 3:
-            return proxy
+        if _proxy_failures.get(idx, 0) < 3:
+            return PROXIES[idx], idx
     log("WARNING: All proxies dead. UCC checks will be UNVERIFIABLE this run.", "WARNING")
-    return None
+    return None, None
 
 
-def mark_proxy_result(proxy, ok):
-    if proxy is None:
+def mark_proxy_result(idx, ok):
+    if idx is None:
         return
     if ok:
-        proxy_failures[proxy] = 0
+        _proxy_failures[idx] = 0
     else:
-        proxy_failures[proxy] = proxy_failures.get(proxy, 0) + 1
+        _proxy_failures[idx] = _proxy_failures.get(idx, 0) + 1
 
 
-def parse_proxy(proxy_url):
-    """Split a http://user:pass@host:port proxy URL for Playwright's proxy option."""
-    u = urlparse(proxy_url)
-    server = f"{u.scheme}://{u.hostname}:{u.port}"
-    return {"server": server, "username": u.username or "", "password": u.password or ""}
+def _proxy_to_requests_url(proxy_dict):
+    """Convert Playwright proxy dict back to http://user:pass@host:port for requests lib."""
+    server = proxy_dict["server"].replace("http://", "").replace("https://", "")
+    return f"http://{proxy_dict['username']}:{proxy_dict['password']}@{server}"
 
 
 def test_all_proxies():
@@ -599,21 +605,22 @@ def test_all_proxies():
     log("TESTING ALL PROXIES")
     log("=" * 55)
     results = []
-    for i, proxy in enumerate(PROXIES, 1):
+    for i, proxy_dict in enumerate(PROXIES):
+        req_url = _proxy_to_requests_url(proxy_dict)
         try:
             resp = requests.get(
                 "https://ifconfig.me/ip",
-                proxies={"http": proxy, "https": proxy},
+                proxies={"http": req_url, "https": req_url},
                 timeout=15,
             )
             ok = resp.status_code == 200
-            results.append((proxy, ok, resp.text.strip() if ok else f"HTTP {resp.status_code}"))
+            results.append((proxy_dict["server"], ok, resp.text.strip() if ok else f"HTTP {resp.status_code}"))
         except Exception as e:
-            results.append((proxy, False, str(e)[:60]))
+            results.append((proxy_dict["server"], False, str(e)[:60]))
         ok = results[-1][1]
-        mark_proxy_result(proxy, ok)
+        mark_proxy_result(i, ok)
         status = "PASS" if ok else "FAIL"
-        log(f"  [{i:2}/{len(PROXIES)}] {status:4} {proxy} — {results[-1][2]}")
+        log(f"  [{i + 1:2}/{len(PROXIES)}] {status:4} {proxy_dict['server']} — {results[-1][2]}")
     passed = sum(1 for _, ok, _ in results if ok)
     log("=" * 55)
     log(f"PROXY TEST COMPLETE: {passed}/{len(PROXIES)} passed")
@@ -695,14 +702,12 @@ def human_mouse_move(page):
         pass
 
 
-def launch_browser(p, proxy_url=None, ignore_cert_errors=False):
-    """Launch a Chromium browser. Caller MUST call browser.close() explicitly.
+def launch_browser(p, proxy_dict=None, ignore_cert_errors=False):
+    """Launch Chromium with correct proxy placement. Caller MUST close browser.
 
-    Proxy is set at BOTH launch() and new_context() — Chromium does not
-    reliably inherit a launch-level proxy into contexts created via
-    browser.new_context(), so UCC calls (which need proxy routing) were
-    silently going out on the VPS's direct IP with only the launch-level
-    setting. SAFER/DOT calls pass proxy_url=None and stay unaffected.
+    Proxy is set at new_context() level with per-context hint at launch().
+    ignore_https_errors=True on all contexts fixes PA ERR_CERT_COMMON_NAME_INVALID
+    and similar SSL issues across state portals.
     """
     chromium_args = [
         "--disable-blink-features=AutomationControlled",
@@ -712,21 +717,16 @@ def launch_browser(p, proxy_url=None, ignore_cert_errors=False):
     ]
     if ignore_cert_errors:
         chromium_args.append("--ignore-certificate-errors")
-    launch_kwargs = dict(
-        headless=True,
-        args=chromium_args,
-    )
-    context_kwargs = dict(
+    launch_proxy = {"server": "per-context"} if proxy_dict else None
+    browser = p.chromium.launch(headless=True, args=chromium_args, proxy=launch_proxy)
+    context = browser.new_context(
+        proxy=proxy_dict,
+        ignore_https_errors=True,
         user_agent=random.choice(USER_AGENTS),
         viewport={"width": random.randint(1200, 1440), "height": random.randint(700, 900)},
         locale="en-US",
         timezone_id="America/New_York",
     )
-    if proxy_url:
-        launch_kwargs["proxy"] = parse_proxy(proxy_url)
-        context_kwargs["proxy"] = parse_proxy(proxy_url)
-    browser = p.chromium.launch(**launch_kwargs)
-    context = browser.new_context(**context_kwargs)
     return browser, context
 
 
@@ -891,8 +891,9 @@ def fetch_motus_tier1(limit=200):
     today = datetime.now()
     start_d = today - timedelta(days=7)
     end_d = today - timedelta(days=2)
-    start, end = _soql_timestamp(start_d), _soql_timestamp(end_d)
-    where = (f"status_code='A' AND power_units>=1 AND power_units<=5 "
+    start = start_d.strftime("%Y%m%d")
+    end = end_d.strftime("%Y%m%d")
+    where = (f"status_code='A' AND power_units::number>=1 AND power_units::number<=5 "
              f"AND (email_address IS NOT NULL OR phone IS NOT NULL) "
              f"AND add_date>='{start}' AND add_date<'{end}'")
     log(f"Fetching T1 from Census ({start_d.date()} to {end_d.date()}), target {limit}...")
@@ -920,15 +921,15 @@ def fetch_census_tier2(limit=200):
     today = datetime.now()
     state = get_scrape_state()
     t2_last = state.get("TIER2_RECENT", {}).get("last_add_date")
-    end_cutoff = _soql_timestamp(today - timedelta(days=90))
-    start_cutoff = _soql_timestamp(today - timedelta(days=8))
+    end_cutoff = (today - timedelta(days=90)).strftime("%Y%m%d")
+    start_cutoff = (today - timedelta(days=8)).strftime("%Y%m%d")
     if t2_last:
-        where = (f"status_code='A' AND power_units>=1 AND power_units<=5 "
+        where = (f"status_code='A' AND power_units::number>=1 AND power_units::number<=5 "
                  f"AND (email_address IS NOT NULL OR phone IS NOT NULL) "
                  f"AND add_date<'{t2_last}' AND add_date>='{end_cutoff}'")
         log(f"Fetching CENSUS T2 (continuing before {t2_last}), target {limit}...")
     else:
-        where = (f"status_code='A' AND power_units>=1 AND power_units<=5 "
+        where = (f"status_code='A' AND power_units::number>=1 AND power_units::number<=5 "
                  f"AND (email_address IS NOT NULL OR phone IS NOT NULL) "
                  f"AND add_date>='{end_cutoff}' AND add_date<'{start_cutoff}'")
         log(f"Fetching CENSUS T2 (first run, 8-90 days), target {limit}...")
@@ -1069,6 +1070,9 @@ def enrich_from_safer(carrier, retried=False):
     usdot = carrier["usdot"]
     url = SAFER_URL.format(usdot=usdot)
     browser = None
+    context = None
+    page = None
+    html = None
     try:
         with sync_playwright() as p:
             browser, context = launch_browser(p)
@@ -1080,26 +1084,32 @@ def enrich_from_safer(carrier, retried=False):
             except Exception:
                 pass
             html = page.content()
-            context.close()
-            browser.close()
-        if not html or len(html) < 500:
-            raise ValueError("empty SAFER response")
-        return _parse_safer_html(html, carrier)
     except Exception as e:
-        if browser is not None:
-            try:
-                browser.close()
-            except Exception:
-                pass
         if not retried:
             log(f"  SAFER error USDOT {usdot}: {str(e)[:60]} — retrying once", "WARNING")
-            time.sleep(random.uniform(3, 6))
-            return enrich_from_safer(carrier, retried=True)
-        log(f"  SAFER failed twice for USDOT {usdot}: {str(e)[:60]} — marking UNKNOWN", "WARNING")
-        carrier["property_authority"] = "UNKNOWN"
-        carrier["safety_rating"] = "UNKNOWN"
-        carrier["authority_check_after"] = (datetime.now() + timedelta(days=3)).strftime("%Y-%m-%d")
-        return carrier
+        else:
+            log(f"  SAFER failed twice for USDOT {usdot}: {str(e)[:60]} — marking UNKNOWN", "WARNING")
+    finally:
+        if page:
+            try: page.close()
+            except Exception: pass
+        if context:
+            try: context.close()
+            except Exception: pass
+        if browser:
+            try: browser.close()
+            except Exception: pass
+
+    if html and len(html) >= 500:
+        return _parse_safer_html(html, carrier)
+
+    if not retried:
+        time.sleep(random.uniform(3, 6))
+        return enrich_from_safer(carrier, retried=True)
+    carrier["property_authority"] = "UNKNOWN"
+    carrier["safety_rating"] = "UNKNOWN"
+    carrier["authority_check_after"] = (datetime.now() + timedelta(days=3)).strftime("%Y-%m-%d")
+    return carrier
 
 
 def enrich_carriers_from_safer(carriers):
@@ -1254,7 +1264,7 @@ def _ucc_florida_post(search_name, full_name):
         return "UNVERIFIABLE"
 
 
-def _ucc_portal_search(state, url, search_term, proxy):
+def _ucc_portal_search(state, url, search_term, proxy_dict, proxy_idx):
     """Navigate a UCC portal and submit a debtor-name search. Returns the result
     page HTML, or None if the portal could not be searched (no debtor-name field
     found, navigation error, proxy failure, etc.) — callers must treat None as
@@ -1262,10 +1272,12 @@ def _ucc_portal_search(state, url, search_term, proxy):
     from playwright.sync_api import sync_playwright
 
     browser = None
+    context = None
+    page = None
     ok = False
     try:
         with sync_playwright() as p:
-            browser, context = launch_browser(p, proxy_url=proxy, ignore_cert_errors=(state == "PA"))
+            browser, context = launch_browser(p, proxy_dict=proxy_dict, ignore_cert_errors=(state == "PA"))
             page = context.new_page()
             page.goto(url, timeout=45000, wait_until="domcontentloaded")
             human_delay("read")
@@ -1290,8 +1302,6 @@ def _ucc_portal_search(state, url, search_term, proxy):
                     continue
 
             if not filled:
-                context.close()
-                browser.close()
                 return None
 
             human_delay("think")
@@ -1308,27 +1318,29 @@ def _ucc_portal_search(state, url, search_term, proxy):
 
             page.wait_for_load_state("networkidle", timeout=45000)
             content = page.content()
-            context.close()
-            browser.close()
             ok = True
             return content
     except Exception as e:
         log(f"  {state} UCC portal search error ({search_term}): {str(e)[:70]}", "WARNING")
-        if browser is not None:
-            try:
-                browser.close()
-            except Exception:
-                pass
         return None
     finally:
-        mark_proxy_result(proxy, ok)
+        if page:
+            try: page.close()
+            except Exception: pass
+        if context:
+            try: context.close()
+            except Exception: pass
+        if browser:
+            try: browser.close()
+            except Exception: pass
+        mark_proxy_result(proxy_idx, ok)
 
 
-def _ucc_playwright(state, search_name, full_name, proxy):
+def _ucc_playwright(state, search_name, full_name, proxy_dict, proxy_idx):
     url = UCC_PORTALS.get(state)
     if not url or url in ("FL_API", "SKIP"):
         return "UNVERIFIABLE"
-    content = _ucc_portal_search(state, url, search_name, proxy)
+    content = _ucc_portal_search(state, url, search_name, proxy_dict, proxy_idx)
     if content is None:
         return "UNVERIFIABLE"
     return _detect_lien_status(content, full_name)
@@ -1350,10 +1362,10 @@ def check_ucc_lien(company_name, formation_state, physical_state=""):
     if state == "FL":
         return _ucc_florida_post(search_name, company_name)
 
-    proxy = get_next_proxy()
-    if proxy is None:
+    proxy_dict, proxy_idx = get_next_proxy()
+    if proxy_dict is None:
         return "UNVERIFIABLE"
-    return _ucc_playwright(state, search_name, company_name, proxy)
+    return _ucc_playwright(state, search_name, company_name, proxy_dict, proxy_idx)
 
 
 def run_ucc_checker(limit=150):
@@ -1496,8 +1508,8 @@ def _search_expired_liens_state(state, url, month_start, month_end):
     seen = set()
     liens = []
     for term in EXPIRED_LIEN_SEARCH_TERMS:
-        proxy = get_next_proxy()
-        content = _ucc_portal_search(state, url, term, proxy)
+        proxy_dict, proxy_idx = get_next_proxy()
+        content = _ucc_portal_search(state, url, term, proxy_dict, proxy_idx)
         if content is None:
             continue
         any_success = True
@@ -1556,6 +1568,9 @@ def _enrich_expired_lien(lead):
         return None
     search_name = re.sub(r"[^\w\s]", "", company_name).strip()
     browser = None
+    context = None
+    page = None
+    html = None
     try:
         with sync_playwright() as p:
             browser, context = launch_browser(p)
@@ -1568,44 +1583,46 @@ def _enrich_expired_lien(lead):
             except Exception:
                 pass
             html = page.content()
-            context.close()
-            browser.close()
-
-        if not html or len(html) < 500:
-            return None
-        usdot_match = re.search(r"USDOT\s*Number[^:]*:\s*</[^>]+>\s*<[^>]+>\s*(\d+)", html, re.IGNORECASE)
-        if not usdot_match or usdot_exists(usdot_match.group(1).strip()):
-            return None
-
-        carrier = {
-            "usdot": usdot_match.group(1).strip(), "company_name": company_name, "mc_number": "",
-            "phone": "", "email": "", "address": "",
-            "formation_state": lead.get("lien_state", ""), "physical_state": lead.get("lien_state", ""),
-            "fleet_size": 0, "authority_grant_date": "",
-            "lien_filing_date": lead.get("lien_filing_date", ""), "lien_status": lead.get("lien_status", ""),
-            "lien_state": lead.get("lien_state", ""), "lead_tier": "EXPIRED_LIEN",
-        }
-        carrier = _parse_safer_html(html, carrier)
-        if not (1 <= carrier.get("fleet_size", 0) <= 10):
-            return None
-
-        email_match = re.search(r"[a-zA-Z0-9._%+\-]+@[a-zA-Z0-9.\-]+\.[a-zA-Z]{2,}", html)
-        phone_match = re.search(r"Phone:</A></TH>\s*<TD[^>]*>\s*([\d\(\)\- ]+)", html, re.IGNORECASE)
-        if email_match:
-            carrier["email"] = email_match.group(0).lower()
-        if phone_match:
-            carrier["phone"] = phone_match.group(1).strip()
-        if not carrier["email"] and not carrier["phone"]:
-            return None
-        return carrier
     except Exception as e:
         log(f"  Expired lien SAFER error for {company_name[:30]}: {str(e)[:50]}", "WARNING")
-        if browser is not None:
-            try:
-                browser.close()
-            except Exception:
-                pass
+    finally:
+        if page:
+            try: page.close()
+            except Exception: pass
+        if context:
+            try: context.close()
+            except Exception: pass
+        if browser:
+            try: browser.close()
+            except Exception: pass
+
+    if not html or len(html) < 500:
         return None
+    usdot_match = re.search(r"USDOT\s*Number[^:]*:\s*</[^>]+>\s*<[^>]+>\s*(\d+)", html, re.IGNORECASE)
+    if not usdot_match or usdot_exists(usdot_match.group(1).strip()):
+        return None
+
+    carrier = {
+        "usdot": usdot_match.group(1).strip(), "company_name": company_name, "mc_number": "",
+        "phone": "", "email": "", "address": "",
+        "formation_state": lead.get("lien_state", ""), "physical_state": lead.get("lien_state", ""),
+        "fleet_size": 0, "authority_grant_date": "",
+        "lien_filing_date": lead.get("lien_filing_date", ""), "lien_status": lead.get("lien_status", ""),
+        "lien_state": lead.get("lien_state", ""), "lead_tier": "EXPIRED_LIEN",
+    }
+    carrier = _parse_safer_html(html, carrier)
+    if not (1 <= carrier.get("fleet_size", 0) <= 10):
+        return None
+
+    email_match = re.search(r"[a-zA-Z0-9._%+\-]+@[a-zA-Z0-9.\-]+\.[a-zA-Z]{2,}", html)
+    phone_match = re.search(r"Phone:</A></TH>\s*<TD[^>]*>\s*([\d\(\)\- ]+)", html, re.IGNORECASE)
+    if email_match:
+        carrier["email"] = email_match.group(0).lower()
+    if phone_match:
+        carrier["phone"] = phone_match.group(1).strip()
+    if not carrier["email"] and not carrier["phone"]:
+        return None
+    return carrier
 
 
 def run_expired_liens(limit=100):
