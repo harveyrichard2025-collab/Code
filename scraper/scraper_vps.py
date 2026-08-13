@@ -146,7 +146,7 @@ UCC_PORTALS = {
     "AR": "https://www.sos.arkansas.gov/ucc-search/",
     "MS": "https://www.sos.ms.gov/ucc-search",
     "MI": "https://cofs.lara.state.mi.us/CorpWeb/UCCSearch/SearchUCC.aspx",
-    "IN": "https://inbiz.in.gov/ucc/search",
+    "IN": "SKIP",
     "OR": "https://secure.sos.state.or.us/ucc/searchUCC.do",
     "UT": "https://ucc.utah.gov/search",
     "SD": "https://sosenterprise.sd.gov/BusinessServices/UCC/UCCSearch.aspx",
@@ -703,11 +703,12 @@ def human_mouse_move(page):
 
 
 def launch_browser(p, proxy_dict=None, ignore_cert_errors=False):
-    """Launch Chromium with correct proxy placement. Caller MUST close browser.
+    """Launch Chromium with proxy at BOTH launch() and new_context().
 
-    Proxy is set at new_context() level with per-context hint at launch().
-    ignore_https_errors=True on all contexts fixes PA ERR_CERT_COMMON_NAME_INVALID
-    and similar SSL issues across state portals.
+    Bundled Chromium ignores the 'per-context' hint — the proxy must be set
+    at launch() so Chromium initializes its network proxy subsystem, AND
+    repeated at new_context() so the context inherits it.
+    ignore_https_errors=True on all contexts fixes PA ERR_CERT_COMMON_NAME_INVALID.
     """
     chromium_args = [
         "--disable-blink-features=AutomationControlled",
@@ -717,10 +718,13 @@ def launch_browser(p, proxy_dict=None, ignore_cert_errors=False):
     ]
     if ignore_cert_errors:
         chromium_args.append("--ignore-certificate-errors")
-    launch_proxy = {"server": "per-context"} if proxy_dict else None
-    browser = p.chromium.launch(headless=True, args=chromium_args, proxy=launch_proxy)
+    browser = p.chromium.launch(
+        headless=True,
+        args=chromium_args,
+        proxy=proxy_dict if proxy_dict else None,
+    )
     context = browser.new_context(
-        proxy=proxy_dict,
+        proxy=proxy_dict if proxy_dict else None,
         ignore_https_errors=True,
         user_agent=random.choice(USER_AGENTS),
         viewport={"width": random.randint(1200, 1440), "height": random.randint(700, 900)},
@@ -1271,6 +1275,11 @@ def _ucc_portal_search(state, url, search_term, proxy_dict, proxy_idx):
     UNVERIFIABLE, never as an empty/negative result."""
     from playwright.sync_api import sync_playwright
 
+    if proxy_dict:
+        log(f"  {state} UCC: proxy={proxy_dict['server']} idx={proxy_idx} search='{search_term}'")
+    else:
+        log(f"  {state} UCC: NO PROXY (will likely fail) search='{search_term}'", "WARNING")
+
     browser = None
     context = None
     page = None
@@ -1279,7 +1288,7 @@ def _ucc_portal_search(state, url, search_term, proxy_dict, proxy_idx):
         with sync_playwright() as p:
             browser, context = launch_browser(p, proxy_dict=proxy_dict, ignore_cert_errors=(state == "PA"))
             page = context.new_page()
-            page.goto(url, timeout=45000, wait_until="domcontentloaded")
+            page.goto(url, timeout=60000, wait_until="domcontentloaded")
             human_delay("read")
             human_mouse_move(page)
 
@@ -1316,7 +1325,7 @@ def _ucc_portal_search(state, url, search_term, proxy_dict, proxy_idx):
             if not submitted:
                 page.keyboard.press("Enter")
 
-            page.wait_for_load_state("networkidle", timeout=45000)
+            page.wait_for_load_state("networkidle", timeout=60000)
             content = page.content()
             ok = True
             return content
