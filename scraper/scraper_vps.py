@@ -1080,13 +1080,16 @@ def enrich_from_safer(carrier, retried=False):
         with sync_playwright() as p:
             browser, context = launch_browser(p)
             page = context.new_page()
-            page.goto(url, timeout=30000, wait_until="domcontentloaded")
+            Stealth().apply_stealth_sync(page)
+            page.goto(url, timeout=60000, wait_until="commit")
+            page.wait_for_timeout(5000)
             human_delay("read")
             try:
-                page.wait_for_selector("td.queryfield", timeout=8000)
+                page.wait_for_selector("td.queryfield", timeout=15000)
             except Exception:
                 pass
             html = page.content()
+            log(f"  SAFER USDOT {usdot}: got {len(html)} bytes")
     except Exception as e:
         if not retried:
             log(f"  SAFER error USDOT {usdot}: {str(e)[:60]} — retrying once", "WARNING")
@@ -1103,11 +1106,11 @@ def enrich_from_safer(carrier, retried=False):
             try: browser.close()
             except Exception: pass
 
-    if html and len(html) >= 500:
+    if html and len(html) >= 10000:
         return _parse_safer_html(html, carrier)
 
     if html is not None:
-        log(f"  SAFER USDOT {usdot}: response too short ({len(html)} bytes), likely blocked or empty page", "WARNING")
+        log(f"  SAFER USDOT {usdot}: response too short ({len(html)} bytes) — block page or captcha", "WARNING")
     elif not retried:
         log(f"  SAFER USDOT {usdot}: no HTML received (exception path)", "WARNING")
 
@@ -1295,7 +1298,7 @@ def _ucc_portal_search(state, url, search_term, proxy_dict, proxy_idx):
             page = context.new_page()
             Stealth().apply_stealth_sync(page)
             page.goto(url, timeout=90000, wait_until="commit")
-            page.wait_for_timeout(10000)
+            page.wait_for_timeout(15000)
             human_delay("read")
             human_mouse_move(page)
 
@@ -1332,6 +1335,7 @@ def _ucc_portal_search(state, url, search_term, proxy_dict, proxy_idx):
             if not submitted:
                 page.keyboard.press("Enter")
 
+            page.wait_for_timeout(5000)
             page.wait_for_load_state("networkidle", timeout=90000)
             content = page.content()
             ok = True
