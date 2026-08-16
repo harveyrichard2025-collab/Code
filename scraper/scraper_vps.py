@@ -44,7 +44,7 @@ EMAIL_FROM      = "harveyrichard2025@gmail.com"
 # Test: echo "Subject: test" | msmtp $EMAIL_RECIPIENT
 
 # ═════════════════════════════════════════════════════════════
-# WEBSHARE PROXIES — UCC portals only, never SAFER/DOT API
+# WEBSHARE PROXIES — UCC portals + SAFER (VPS IP blocked by SAFER)
 # ═════════════════════════════════════════════════════════════
 _RAW_PROXIES = [
     "fzxjsoui:tktu2b9uv8rm@31.56.127.193:7684",
@@ -1066,22 +1066,17 @@ def _parse_safer_html(html, carrier):
     return carrier
 
 
-def enrich_from_safer(carrier, retried=False):
-    """SAFER lookup via Playwright + residential proxy. Retries once with a different proxy, then marks UNKNOWN."""
+def _safer_fetch_page(usdot, url):
+    """Single SAFER page fetch attempt with proxy + stealth. Returns HTML or None."""
     from playwright.sync_api import sync_playwright
 
-    usdot = carrier["usdot"]
-    url = SAFER_URL.format(usdot=usdot)
     proxy_dict, proxy_idx = get_next_proxy()
     if proxy_dict:
         log(f"  SAFER USDOT {usdot}: proxy={proxy_dict['server']} idx={proxy_idx}")
     else:
         log(f"  SAFER USDOT {usdot}: NO PROXY available", "WARNING")
-    browser = None
-    context = None
-    page = None
+    browser = context = page = None
     html = None
-    ok = False
     try:
         with sync_playwright() as p:
             browser, context = launch_browser(p, proxy_dict=proxy_dict)
@@ -1097,10 +1092,7 @@ def enrich_from_safer(carrier, retried=False):
             html = page.content()
             log(f"  SAFER USDOT {usdot}: got {len(html)} bytes")
     except Exception as e:
-        if not retried:
-            log(f"  SAFER error USDOT {usdot}: {str(e)[:60]} — retrying once", "WARNING")
-        else:
-            log(f"  SAFER failed twice for USDOT {usdot}: {str(e)[:60]} — marking UNKNOWN", "WARNING")
+        log(f"  SAFER error USDOT {usdot}: {str(e)[:60]}", "WARNING")
     finally:
         if page:
             try: page.close()
@@ -1111,22 +1103,27 @@ def enrich_from_safer(carrier, retried=False):
         if browser:
             try: browser.close()
             except Exception: pass
-        mark_proxy_result(proxy_idx, ok)
+        mark_proxy_result(proxy_idx, html is not None and len(html) >= 5000)
+    return html
 
-    if html and len(html) >= 10000:
-        ok = True
-        mark_proxy_result(proxy_idx, True)
-        return _parse_safer_html(html, carrier)
 
-    if html is not None:
-        log(f"  SAFER USDOT {usdot}: response too short ({len(html)} bytes) — block page or captcha", "WARNING")
-    elif not retried:
-        log(f"  SAFER USDOT {usdot}: no HTML received (exception path)", "WARNING")
+def enrich_from_safer(carrier):
+    """SAFER lookup via Playwright + residential proxy. Tries up to 3 proxies, then marks UNKNOWN."""
+    usdot = carrier["usdot"]
+    url = SAFER_URL.format(usdot=usdot)
 
-    if not retried:
-        time.sleep(random.uniform(3, 6))
-        return enrich_from_safer(carrier, retried=True)
-    log(f"  SAFER USDOT {usdot}: giving up after 2 attempts — marking Auth:UNKNOWN", "WARNING")
+    for attempt in range(1, 4):
+        html = _safer_fetch_page(usdot, url)
+        if html and len(html) >= 5000:
+            return _parse_safer_html(html, carrier)
+        if html is not None:
+            log(f"  SAFER USDOT {usdot}: attempt {attempt}/3 — {len(html)} bytes (block page)", "WARNING")
+        else:
+            log(f"  SAFER USDOT {usdot}: attempt {attempt}/3 — no HTML received", "WARNING")
+        if attempt < 3:
+            time.sleep(random.uniform(3, 6))
+
+    log(f"  SAFER USDOT {usdot}: giving up after 3 attempts — marking Auth:UNKNOWN", "WARNING")
     carrier["property_authority"] = "UNKNOWN"
     carrier["safety_rating"] = "UNKNOWN"
     carrier["authority_check_after"] = (datetime.now() + timedelta(days=3)).strftime("%Y-%m-%d")
@@ -1135,13 +1132,22 @@ def enrich_from_safer(carrier, retried=False):
 
 def enrich_carriers_from_safer(carriers):
     enriched = []
+    skipped = 0
     for i, carrier in enumerate(carriers):
-        if i > 0 and i % PLAYWRIGHT_RESTART_EVERY == 0:
-            log(f"  Memory guard: pausing after {i} carriers (browser restart point)")
+        auth = carrier.get("property_authority", "UNKNOWN")
+        if auth not in ("UNKNOWN", ""):
+            log(f"  SAFER skip USDOT {carrier['usdot']}: already has Auth:{auth} from MOTUS")
+            skipped += 1
+            enriched.append(carrier)
+            continue
+        if i > 0 and (i - skipped) > 0 and (i - skipped) % PLAYWRIGHT_RESTART_EVERY == 0:
+            log(f"  Memory guard: pausing after {i - skipped} SAFER lookups (browser restart point)")
             human_delay("restart_pause")
         carrier = enrich_from_safer(carrier)
         enriched.append(carrier)
         human_delay("short")
+    if skipped:
+        log(f"  SAFER cache: skipped {skipped} carriers with existing auth status")
     return enriched
 
 
@@ -1596,22 +1602,24 @@ def _enrich_expired_lien(lead):
     if not company_name:
         return None
     search_name = re.sub(r"[^\w\s]", "", company_name).strip()
-    browser = None
-    context = None
-    page = None
+    url = SAFER_NAME_URL.format(name=requests.utils.quote(search_name))
+    proxy_dict, proxy_idx = get_next_proxy()
+    browser = context = page = None
     html = None
     try:
         with sync_playwright() as p:
-            browser, context = launch_browser(p)
+            browser, context = launch_browser(p, proxy_dict=proxy_dict)
             page = context.new_page()
-            url = SAFER_NAME_URL.format(name=requests.utils.quote(search_name))
-            page.goto(url, timeout=30000, wait_until="domcontentloaded")
+            Stealth().apply_stealth_sync(page)
+            page.goto(url, timeout=60000, wait_until="commit")
+            page.wait_for_timeout(5000)
             human_delay("read")
             try:
-                page.wait_for_selector("td.queryfield", timeout=8000)
+                page.wait_for_selector("td.queryfield", timeout=15000)
             except Exception:
                 pass
             html = page.content()
+            log(f"  Expired lien SAFER '{company_name[:30]}': got {len(html)} bytes")
     except Exception as e:
         log(f"  Expired lien SAFER error for {company_name[:30]}: {str(e)[:50]}", "WARNING")
     finally:
@@ -1624,8 +1632,9 @@ def _enrich_expired_lien(lead):
         if browser:
             try: browser.close()
             except Exception: pass
+        mark_proxy_result(proxy_idx, html is not None and len(html) >= 5000)
 
-    if not html or len(html) < 500:
+    if not html or len(html) < 5000:
         return None
     usdot_match = re.search(r"USDOT\s*Number[^:]*:\s*</[^>]+>\s*<[^>]+>\s*(\d+)", html, re.IGNORECASE)
     if not usdot_match or usdot_exists(usdot_match.group(1).strip()):
