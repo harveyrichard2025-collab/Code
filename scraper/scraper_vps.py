@@ -16,6 +16,7 @@ import time
 from datetime import datetime, timedelta
 from logging.handlers import RotatingFileHandler
 import requests
+from playwright_stealth import stealth_sync
 
 os.environ.setdefault("PLAYWRIGHT_BROWSERS_PATH", "/root/.cache/ms-playwright")
 logging.getLogger("playwright").setLevel(logging.ERROR)
@@ -114,9 +115,7 @@ LI_ENDPOINT     = "https://data.transportation.gov/resource/x96h-evps.json"
 SAFER_URL       = "https://safer.fmcsa.dot.gov/query.asp?query_type=queryCarrierSnapshot&query_param=USDOT&query_string={usdot}"
 SAFER_NAME_URL  = "https://safer.fmcsa.dot.gov/query.asp?query_type=queryCarrierSnapshot&query_param=NAME&query_string={name}"
 
-# BOC-3 dataset ID has not been confirmed against the Socrata catalog.
-# fetch_boc3_filings() degrades to a no-op with a warning until BOC3_ENDPOINT is set.
-BOC3_ENDPOINT = None
+BOC3_ENDPOINT = "https://data.transportation.gov/resource/2emp-mxtb.json"
 
 USER_AGENTS = [
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
@@ -720,6 +719,7 @@ def launch_browser(p, proxy_dict=None, ignore_cert_errors=False):
         chromium_args.append("--ignore-certificate-errors")
     browser = p.chromium.launch(
         headless=True,
+        channel="chrome",
         args=chromium_args,
         proxy=proxy_dict if proxy_dict else None,
     )
@@ -1288,7 +1288,9 @@ def _ucc_portal_search(state, url, search_term, proxy_dict, proxy_idx):
         with sync_playwright() as p:
             browser, context = launch_browser(p, proxy_dict=proxy_dict, ignore_cert_errors=(state == "PA"))
             page = context.new_page()
-            page.goto(url, timeout=60000, wait_until="domcontentloaded")
+            stealth_sync(page)
+            page.goto(url, timeout=90000, wait_until="commit")
+            page.wait_for_timeout(10000)
             human_delay("read")
             human_mouse_move(page)
 
@@ -1325,7 +1327,7 @@ def _ucc_portal_search(state, url, search_term, proxy_dict, proxy_idx):
             if not submitted:
                 page.keyboard.press("Enter")
 
-            page.wait_for_load_state("networkidle", timeout=60000)
+            page.wait_for_load_state("networkidle", timeout=90000)
             content = page.content()
             ok = True
             return content
