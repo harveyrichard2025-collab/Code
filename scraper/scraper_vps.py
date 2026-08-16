@@ -1067,18 +1067,24 @@ def _parse_safer_html(html, carrier):
 
 
 def enrich_from_safer(carrier, retried=False):
-    """SAFER lookup via Playwright, no proxy. Retries once on failure, then marks UNKNOWN."""
+    """SAFER lookup via Playwright + residential proxy. Retries once with a different proxy, then marks UNKNOWN."""
     from playwright.sync_api import sync_playwright
 
     usdot = carrier["usdot"]
     url = SAFER_URL.format(usdot=usdot)
+    proxy_dict, proxy_idx = get_next_proxy()
+    if proxy_dict:
+        log(f"  SAFER USDOT {usdot}: proxy={proxy_dict['server']} idx={proxy_idx}")
+    else:
+        log(f"  SAFER USDOT {usdot}: NO PROXY available", "WARNING")
     browser = None
     context = None
     page = None
     html = None
+    ok = False
     try:
         with sync_playwright() as p:
-            browser, context = launch_browser(p)
+            browser, context = launch_browser(p, proxy_dict=proxy_dict)
             page = context.new_page()
             Stealth().apply_stealth_sync(page)
             page.goto(url, timeout=60000, wait_until="commit")
@@ -1105,8 +1111,11 @@ def enrich_from_safer(carrier, retried=False):
         if browser:
             try: browser.close()
             except Exception: pass
+        mark_proxy_result(proxy_idx, ok)
 
     if html and len(html) >= 10000:
+        ok = True
+        mark_proxy_result(proxy_idx, True)
         return _parse_safer_html(html, carrier)
 
     if html is not None:
