@@ -16,7 +16,7 @@ import time
 from datetime import datetime, timedelta
 from logging.handlers import RotatingFileHandler
 import requests
-from playwright_stealth import stealth_sync
+from playwright_stealth import Stealth
 
 os.environ.setdefault("PLAYWRIGHT_BROWSERS_PATH", "/root/.cache/ms-playwright")
 logging.getLogger("playwright").setLevel(logging.ERROR)
@@ -1288,7 +1288,7 @@ def _ucc_portal_search(state, url, search_term, proxy_dict, proxy_idx):
         with sync_playwright() as p:
             browser, context = launch_browser(p, proxy_dict=proxy_dict, ignore_cert_errors=(state == "PA"))
             page = context.new_page()
-            stealth_sync(page)
+            Stealth().apply_stealth_sync(page)
             page.goto(url, timeout=90000, wait_until="commit")
             page.wait_for_timeout(10000)
             human_delay("read")
