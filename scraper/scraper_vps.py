@@ -974,20 +974,18 @@ def fetch_boc3_filings():
     if not BOC3_ENDPOINT:
         log("  BOC-3 dataset endpoint not configured — skipping BOC3_FILED signal.", "WARNING")
         return []
-    cols = _discover_schema(BOC3_ENDPOINT)
-    c_date = _pick(cols, "filing_date", "eff_date", "effective_date", "form_date")
-    c_dot = _pick(cols, "dot_number", "usdot_number", "usdot")
-    if not c_date or not c_dot:
-        log(f"  BOC-3: required columns missing (date={c_date}, dot={c_dot}) — skipping", "WARNING")
-        return []
     try:
-        today = datetime.now()
-        start = _soql_timestamp(today - timedelta(days=3))
-        resp = fetch_with_retry(BOC3_ENDPOINT, params={"$where": f"{c_date}>='{start}'", "$limit": 500})
+        resp = fetch_with_retry(BOC3_ENDPOINT, params={
+            "$select": "dot_number",
+            "$limit": 5000,
+        })
         if resp is None or resp.status_code != 200:
+            log(f"  BOC-3 fetch failed (status={getattr(resp, 'status_code', 'None')})", "WARNING")
             return []
         rows = resp.json()
-        return [str(r.get(c_dot, "")).strip() for r in rows if r.get(c_dot)]
+        dots = [str(r.get("dot_number", "")).strip() for r in rows if r.get("dot_number")]
+        log(f"  BOC-3: fetched {len(dots)} filings for cross-reference")
+        return dots
     except Exception as e:
         log(f"  BOC-3 fetch error: {e}", "WARNING")
         return []
@@ -1026,6 +1024,7 @@ def _parse_safer_html(html, carrier):
             carrier["property_authority"] = "UNKNOWN"
     else:
         carrier["property_authority"] = "UNKNOWN"
+        log(f"  SAFER USDOT {carrier.get('usdot')}: no 'Operating Authority Status' found in HTML ({len(html)} bytes)", "WARNING")
 
     if carrier["property_authority"] in ("NOT_AUTHORIZED", "UNKNOWN"):
         try:
@@ -1107,9 +1106,15 @@ def enrich_from_safer(carrier, retried=False):
     if html and len(html) >= 500:
         return _parse_safer_html(html, carrier)
 
+    if html is not None:
+        log(f"  SAFER USDOT {usdot}: response too short ({len(html)} bytes), likely blocked or empty page", "WARNING")
+    elif not retried:
+        log(f"  SAFER USDOT {usdot}: no HTML received (exception path)", "WARNING")
+
     if not retried:
         time.sleep(random.uniform(3, 6))
         return enrich_from_safer(carrier, retried=True)
+    log(f"  SAFER USDOT {usdot}: giving up after 2 attempts — marking Auth:UNKNOWN", "WARNING")
     carrier["property_authority"] = "UNKNOWN"
     carrier["safety_rating"] = "UNKNOWN"
     carrier["authority_check_after"] = (datetime.now() + timedelta(days=3)).strftime("%Y-%m-%d")
