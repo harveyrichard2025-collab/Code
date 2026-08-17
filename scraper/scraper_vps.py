@@ -112,8 +112,9 @@ def log(msg, level="INFO"):
 MOTUS_ENDPOINT  = "https://data.transportation.gov/resource/nakq-58th.json"
 CENSUS_ENDPOINT = "https://data.transportation.gov/resource/az4n-8mr2.json"
 LI_ENDPOINT     = "https://data.transportation.gov/resource/x96h-evps.json"
-SAFER_URL       = "https://safer.fmcsa.dot.gov/query.asp?query_type=queryCarrierSnapshot&query_param=USDOT&query_string={usdot}"
-SAFER_NAME_URL  = "https://safer.fmcsa.dot.gov/query.asp?query_type=queryCarrierSnapshot&query_param=NAME&query_string={name}"
+FMCSA_API_KEY   = "395329a577c907dbc671d83f9f552dd685a1f91a"
+FMCSA_CARRIER_URL = "https://mobile.fmcsa.dot.gov/qc/services/carriers/{usdot}?webKey=" + FMCSA_API_KEY
+FMCSA_NAME_URL    = "https://mobile.fmcsa.dot.gov/qc/services/carriers/name/{name}?webKey=" + FMCSA_API_KEY
 
 BOC3_ENDPOINT = "https://data.transportation.gov/resource/2emp-mxtb.json"
 
@@ -1008,146 +1009,79 @@ def apply_early_warning_signals(carriers):
 
 
 # ═════════════════════════════════════════════════════════════
-# SAFER ENRICHMENT (PLAYWRIGHT ONLY — requests returns 403)
+# FMCSA QCMobile API ENRICHMENT (no proxy, no Playwright)
 # ═════════════════════════════════════════════════════════════
-def _parse_safer_html(html, carrier):
-    auth_section = re.search(r"Operating Authority Status:</A></TH>.*?<b>([^<]+)</b>", html, re.IGNORECASE | re.DOTALL)
-    if auth_section:
-        auth_text = auth_section.group(1).strip().upper()
-        if "NOT AUTHORIZED" in auth_text:
-            carrier["property_authority"] = "NOT_AUTHORIZED"
-        elif "PROPERTY" in auth_text:
+def enrich_from_safer(carrier):
+    """FMCSA QCMobile API lookup — direct HTTP, no proxy needed."""
+    usdot = carrier["usdot"]
+    url = FMCSA_CARRIER_URL.format(usdot=usdot)
+    try:
+        resp = requests.get(url, timeout=15)
+        if resp.status_code != 200:
+            log(f"  QCMobile USDOT {usdot}: HTTP {resp.status_code}", "WARNING")
+            carrier["property_authority"] = "UNKNOWN"
+            carrier["authority_check_after"] = (datetime.now() + timedelta(days=3)).strftime("%Y-%m-%d")
+            return carrier
+        data = resp.json()
+        content = data.get("content", [{}])
+        if not content:
+            carrier["property_authority"] = "UNKNOWN"
+            carrier["authority_check_after"] = (datetime.now() + timedelta(days=3)).strftime("%Y-%m-%d")
+            return carrier
+        c = content[0] if isinstance(content, list) else content
+        auth = str(c.get("commonAuthorityStatus", "") or c.get("allowedToOperate", "")).strip().upper()
+        if auth in ("A", "ACTIVE", "Y"):
             carrier["property_authority"] = "ACTIVE"
-        elif "AUTHORIZED FOR" in auth_text:
-            carrier["property_authority"] = "AUTHORIZED_OTHER"
+            carrier["authority_check_after"] = ""
+        elif auth in ("N", "I", "NOT_AUTHORIZED"):
+            carrier["property_authority"] = "NOT_AUTHORIZED"
+            try:
+                grant = datetime.strptime(carrier.get("authority_grant_date", "")[:10], "%Y-%m-%d")
+                carrier["authority_check_after"] = (grant + timedelta(days=21)).strftime("%Y-%m-%d")
+            except Exception:
+                carrier["authority_check_after"] = (datetime.now() + timedelta(days=21)).strftime("%Y-%m-%d")
         else:
             carrier["property_authority"] = "UNKNOWN"
-    else:
-        carrier["property_authority"] = "UNKNOWN"
-        log(f"  SAFER USDOT {carrier.get('usdot')}: no 'Operating Authority Status' found in HTML ({len(html)} bytes)", "WARNING")
-
-    if carrier["property_authority"] in ("NOT_AUTHORIZED", "UNKNOWN"):
-        try:
-            grant = datetime.strptime(carrier.get("authority_grant_date", "")[:10], "%Y-%m-%d")
-            carrier["authority_check_after"] = (grant + timedelta(days=21)).strftime("%Y-%m-%d")
-        except Exception:
             carrier["authority_check_after"] = (datetime.now() + timedelta(days=21)).strftime("%Y-%m-%d")
-    else:
-        carrier["authority_check_after"] = ""
-
-    pu_match = re.search(r'Power Units:</A></TH>\s*<TD class="queryfield"[^>]*>\s*(\d+)', html, re.IGNORECASE)
-    if pu_match:
-        try:
-            pu = int(pu_match.group(1))
-            if pu > 0:
-                carrier["fleet_size"] = pu
-        except ValueError:
-            pass
-
-    if not carrier.get("mc_number"):
-        mc = re.search(r"\bMC-(\d{4,8})\b", html)
-        if mc:
-            carrier["mc_number"] = f"MC-{mc.group(1)}"
-
-    if not carrier.get("phone"):
-        ph = re.search(r'Phone:</A></TH>\s*<TD class="queryfield"[^>]*colspan=\d+>\s*([\d\(\)\- ]+)', html, re.IGNORECASE)
-        if ph:
-            carrier["phone"] = ph.group(1).strip()
-
-    if re.search(r"\bSATISFACTORY\b", html):
-        carrier["safety_rating"] = "SATISFACTORY"
-    elif re.search(r"\bCONDITIONAL\b", html):
-        carrier["safety_rating"] = "CONDITIONAL"
-    elif re.search(r"\bUNSATISFACTORY\b", html):
-        carrier["safety_rating"] = "UNSATISFACTORY"
-    else:
-        carrier["safety_rating"] = "NOT_RATED"
-
-    return carrier
-
-
-def _safer_fetch_page(usdot, url):
-    """Single SAFER page fetch attempt with proxy + stealth. Returns HTML or None."""
-    from playwright.sync_api import sync_playwright
-
-    proxy_dict, proxy_idx = get_next_proxy()
-    if proxy_dict:
-        log(f"  SAFER USDOT {usdot}: proxy={proxy_dict['server']} idx={proxy_idx}")
-    else:
-        log(f"  SAFER USDOT {usdot}: NO PROXY available", "WARNING")
-    browser = context = page = None
-    html = None
-    try:
-        with sync_playwright() as p:
-            browser, context = launch_browser(p, proxy_dict=proxy_dict)
-            page = context.new_page()
-            Stealth().apply_stealth_sync(page)
-            page.goto(url, timeout=60000, wait_until="commit")
-            page.wait_for_timeout(5000)
-            human_delay("read")
+        pu = c.get("totalPowerUnits") or c.get("powerUnits")
+        if pu:
             try:
-                page.wait_for_selector("td.queryfield", timeout=15000)
-            except Exception:
+                carrier["fleet_size"] = int(pu)
+            except (ValueError, TypeError):
                 pass
-            html = page.content()
-            log(f"  SAFER USDOT {usdot}: got {len(html)} bytes")
+        mc = c.get("mcMxFfNumbers", [])
+        if mc and isinstance(mc, list) and mc[0]:
+            prefix = str(mc[0].get("prefix", "")).strip()
+            number = str(mc[0].get("number", "")).strip()
+            if prefix and number:
+                carrier["mc_number"] = f"{prefix}-{number}"
+        if not carrier.get("phone"):
+            carrier["phone"] = str(c.get("phone", "")).strip()
+        carrier["safety_rating"] = str(c.get("safetyRating", "NOT_RATED")).strip() or "NOT_RATED"
+        log(f"  QCMobile USDOT {usdot}: Auth={carrier['property_authority']} Fleet={carrier.get('fleet_size','')} Safety={carrier['safety_rating']}")
+        return carrier
     except Exception as e:
-        log(f"  SAFER error USDOT {usdot}: {str(e)[:60]}", "WARNING")
-    finally:
-        if page:
-            try: page.close()
-            except Exception: pass
-        if context:
-            try: context.close()
-            except Exception: pass
-        if browser:
-            try: browser.close()
-            except Exception: pass
-        mark_proxy_result(proxy_idx, html is not None and len(html) >= 5000)
-    return html
-
-
-def enrich_from_safer(carrier):
-    """SAFER lookup via Playwright + residential proxy. Tries up to 3 proxies, then marks UNKNOWN."""
-    usdot = carrier["usdot"]
-    url = SAFER_URL.format(usdot=usdot)
-
-    for attempt in range(1, 4):
-        html = _safer_fetch_page(usdot, url)
-        if html and len(html) >= 5000:
-            return _parse_safer_html(html, carrier)
-        if html is not None:
-            log(f"  SAFER USDOT {usdot}: attempt {attempt}/3 — {len(html)} bytes (block page)", "WARNING")
-        else:
-            log(f"  SAFER USDOT {usdot}: attempt {attempt}/3 — no HTML received", "WARNING")
-        if attempt < 3:
-            time.sleep(random.uniform(3, 6))
-
-    log(f"  SAFER USDOT {usdot}: giving up after 3 attempts — marking Auth:UNKNOWN", "WARNING")
-    carrier["property_authority"] = "UNKNOWN"
-    carrier["safety_rating"] = "UNKNOWN"
-    carrier["authority_check_after"] = (datetime.now() + timedelta(days=3)).strftime("%Y-%m-%d")
-    return carrier
+        log(f"  QCMobile API error USDOT {usdot}: {e}", "WARNING")
+        carrier["property_authority"] = "UNKNOWN"
+        carrier["safety_rating"] = "UNKNOWN"
+        carrier["authority_check_after"] = (datetime.now() + timedelta(days=3)).strftime("%Y-%m-%d")
+        return carrier
 
 
 def enrich_carriers_from_safer(carriers):
     enriched = []
     skipped = 0
-    for i, carrier in enumerate(carriers):
+    for carrier in carriers:
         auth = carrier.get("property_authority", "UNKNOWN")
         if auth not in ("UNKNOWN", ""):
-            log(f"  SAFER skip USDOT {carrier['usdot']}: already has Auth:{auth} from MOTUS")
+            log(f"  QCMobile skip USDOT {carrier['usdot']}: already has Auth:{auth} from MOTUS")
             skipped += 1
             enriched.append(carrier)
             continue
-        if i > 0 and (i - skipped) > 0 and (i - skipped) % PLAYWRIGHT_RESTART_EVERY == 0:
-            log(f"  Memory guard: pausing after {i - skipped} SAFER lookups (browser restart point)")
-            human_delay("restart_pause")
         carrier = enrich_from_safer(carrier)
         enriched.append(carrier)
-        human_delay("short")
     if skipped:
-        log(f"  SAFER cache: skipped {skipped} carriers with existing auth status")
+        log(f"  QCMobile cache: skipped {skipped} carriers with existing auth status")
     return enriched
 
 
@@ -1460,9 +1394,7 @@ def run_auth_recheck():
     log(f"Found {len(pending)} leads due for authority re-check")
     results = {"HOT": 0, "PENDING": 0, "STALLED": 0, "UNKNOWN": 0}
 
-    for i, row in enumerate(pending):
-        if i > 0 and i % PLAYWRIGHT_RESTART_EVERY == 0:
-            human_delay("restart_pause")
+    for row in pending:
         carrier = {"usdot": row["usdot"], "company_name": row["company_name"],
                    "authority_grant_date": "", "lead_tier": row["tier"]}
         carrier = enrich_from_safer(carrier)
@@ -1596,71 +1528,56 @@ def _parse_expired_liens_from_html(html, state, month_start_d, month_end_d):
 
 
 def _enrich_expired_lien(lead):
-    from playwright.sync_api import sync_playwright
-
     company_name = lead.get("company_name", "")
     if not company_name:
         return None
     search_name = re.sub(r"[^\w\s]", "", company_name).strip()
-    url = SAFER_NAME_URL.format(name=requests.utils.quote(search_name))
-    proxy_dict, proxy_idx = get_next_proxy()
-    browser = context = page = None
-    html = None
+    url = FMCSA_NAME_URL.format(name=requests.utils.quote(search_name))
     try:
-        with sync_playwright() as p:
-            browser, context = launch_browser(p, proxy_dict=proxy_dict)
-            page = context.new_page()
-            Stealth().apply_stealth_sync(page)
-            page.goto(url, timeout=60000, wait_until="commit")
-            page.wait_for_timeout(5000)
-            human_delay("read")
-            try:
-                page.wait_for_selector("td.queryfield", timeout=15000)
-            except Exception:
-                pass
-            html = page.content()
-            log(f"  Expired lien SAFER '{company_name[:30]}': got {len(html)} bytes")
+        resp = requests.get(url, timeout=15)
+        if resp.status_code != 200:
+            log(f"  Expired lien QCMobile name lookup failed for '{company_name[:30]}': HTTP {resp.status_code}", "WARNING")
+            return None
+        data = resp.json()
+        content = data.get("content", [])
+        if not content:
+            return None
+        c = content[0] if isinstance(content, list) else content
+        usdot = str(c.get("dotNumber", "")).strip()
+        if not usdot or usdot_exists(usdot):
+            return None
+        pu = c.get("totalPowerUnits") or c.get("powerUnits") or 0
+        try:
+            fleet = int(pu)
+        except (ValueError, TypeError):
+            fleet = 0
+        if not (1 <= fleet <= 10):
+            return None
+        phone = str(c.get("phone", "")).strip()
+        email = str(c.get("email", "")).strip().lower()
+        if not phone and not (email and "@" in email):
+            return None
+        carrier = {
+            "usdot": usdot, "company_name": company_name, "mc_number": "",
+            "phone": phone, "email": email, "address": "",
+            "formation_state": lead.get("lien_state", ""), "physical_state": lead.get("lien_state", ""),
+            "fleet_size": fleet, "authority_grant_date": "",
+            "lien_filing_date": lead.get("lien_filing_date", ""), "lien_status": lead.get("lien_status", ""),
+            "lien_state": lead.get("lien_state", ""), "lead_tier": "EXPIRED_LIEN",
+        }
+        auth = str(c.get("commonAuthorityStatus", "") or c.get("allowedToOperate", "")).strip().upper()
+        if auth in ("A", "ACTIVE", "Y"):
+            carrier["property_authority"] = "ACTIVE"
+        elif auth in ("N", "I", "NOT_AUTHORIZED"):
+            carrier["property_authority"] = "NOT_AUTHORIZED"
+        else:
+            carrier["property_authority"] = "UNKNOWN"
+        carrier["safety_rating"] = str(c.get("safetyRating", "NOT_RATED")).strip() or "NOT_RATED"
+        log(f"  Expired lien QCMobile '{company_name[:30]}': USDOT={usdot} Auth={carrier['property_authority']} Fleet={fleet}")
+        return carrier
     except Exception as e:
-        log(f"  Expired lien SAFER error for {company_name[:30]}: {str(e)[:50]}", "WARNING")
-    finally:
-        if page:
-            try: page.close()
-            except Exception: pass
-        if context:
-            try: context.close()
-            except Exception: pass
-        if browser:
-            try: browser.close()
-            except Exception: pass
-        mark_proxy_result(proxy_idx, html is not None and len(html) >= 5000)
-
-    if not html or len(html) < 5000:
+        log(f"  Expired lien QCMobile error for '{company_name[:30]}': {e}", "WARNING")
         return None
-    usdot_match = re.search(r"USDOT\s*Number[^:]*:\s*</[^>]+>\s*<[^>]+>\s*(\d+)", html, re.IGNORECASE)
-    if not usdot_match or usdot_exists(usdot_match.group(1).strip()):
-        return None
-
-    carrier = {
-        "usdot": usdot_match.group(1).strip(), "company_name": company_name, "mc_number": "",
-        "phone": "", "email": "", "address": "",
-        "formation_state": lead.get("lien_state", ""), "physical_state": lead.get("lien_state", ""),
-        "fleet_size": 0, "authority_grant_date": "",
-        "lien_filing_date": lead.get("lien_filing_date", ""), "lien_status": lead.get("lien_status", ""),
-        "lien_state": lead.get("lien_state", ""), "lead_tier": "EXPIRED_LIEN",
-    }
-    carrier = _parse_safer_html(html, carrier)
-    if not (1 <= carrier.get("fleet_size", 0) <= 10):
-        return None
-
-    email_match = re.search(r"[a-zA-Z0-9._%+\-]+@[a-zA-Z0-9.\-]+\.[a-zA-Z]{2,}", html)
-    phone_match = re.search(r"Phone:</A></TH>\s*<TD[^>]*>\s*([\d\(\)\- ]+)", html, re.IGNORECASE)
-    if email_match:
-        carrier["email"] = email_match.group(0).lower()
-    if phone_match:
-        carrier["phone"] = phone_match.group(1).strip()
-    if not carrier["email"] and not carrier["phone"]:
-        return None
-    return carrier
 
 
 def run_expired_liens(limit=100):
