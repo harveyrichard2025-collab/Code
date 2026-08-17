@@ -1023,12 +1023,24 @@ def enrich_from_safer(carrier):
             carrier["authority_check_after"] = (datetime.now() + timedelta(days=3)).strftime("%Y-%m-%d")
             return carrier
         data = resp.json()
+        if str(usdot) == "3728958":
+            log(f"  [DEBUG] QCMobile raw response USDOT {usdot}: {json.dumps(data, indent=2)[:3000]}")
+            log(f"  [DEBUG] Top-level keys: {list(data.keys())}")
         content = data.get("content", [{}])
         if not content:
             carrier["property_authority"] = "UNKNOWN"
             carrier["authority_check_after"] = (datetime.now() + timedelta(days=3)).strftime("%Y-%m-%d")
             return carrier
         c = content[0] if isinstance(content, list) else content
+        if str(usdot) == "3728958":
+            log(f"  [DEBUG] content[0] keys: {list(c.keys()) if isinstance(c, dict) else type(c).__name__}")
+            if isinstance(c, dict) and "carrier" in c:
+                log(f"  [DEBUG] content[0].carrier keys: {list(c['carrier'].keys()) if isinstance(c['carrier'], dict) else type(c['carrier']).__name__}")
+        if isinstance(c, dict) and "carrier" in c and isinstance(c["carrier"], dict):
+            nested = c["carrier"]
+            if nested.get("commonAuthorityStatus") or nested.get("allowedToOperate"):
+                log(f"  [DEBUG] USDOT {usdot}: authority found in nested carrier object, using that")
+                c = nested
         auth = str(c.get("commonAuthorityStatus", "") or c.get("allowedToOperate", "")).strip().upper()
         if auth in ("A", "ACTIVE", "Y"):
             carrier["property_authority"] = "ACTIVE"
@@ -1543,6 +1555,11 @@ def _enrich_expired_lien(lead):
         if not content:
             return None
         c = content[0] if isinstance(content, list) else content
+        if isinstance(c, dict) and "carrier" in c and isinstance(c["carrier"], dict):
+            nested = c["carrier"]
+            if nested.get("commonAuthorityStatus") or nested.get("allowedToOperate"):
+                log(f"  [DEBUG] Expired lien '{company_name[:30]}': authority found in nested carrier object, using that")
+                c = nested
         usdot = str(c.get("dotNumber", "")).strip()
         if not usdot or usdot_exists(usdot):
             return None
