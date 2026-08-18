@@ -1028,7 +1028,12 @@ def enrich_from_safer(carrier):
             carrier["property_authority"] = "UNKNOWN"
             carrier["authority_check_after"] = (datetime.now() + timedelta(days=3)).strftime("%Y-%m-%d")
             return carrier
-        c = content[0] if isinstance(content, list) else content
+        if isinstance(content, list):
+            c = content[0].get("carrier", content[0])
+        elif isinstance(content, dict):
+            c = content.get("carrier", content)
+        else:
+            c = {}
         auth = str(c.get("commonAuthorityStatus", "") or c.get("allowedToOperate", "")).strip().upper()
         if auth in ("A", "ACTIVE", "Y"):
             carrier["property_authority"] = "ACTIVE"
@@ -1542,7 +1547,12 @@ def _enrich_expired_lien(lead):
         content = data.get("content", [])
         if not content:
             return None
-        c = content[0] if isinstance(content, list) else content
+        if isinstance(content, list):
+            c = content[0].get("carrier", content[0])
+        elif isinstance(content, dict):
+            c = content.get("carrier", content)
+        else:
+            c = {}
         usdot = str(c.get("dotNumber", "")).strip()
         if not usdot or usdot_exists(usdot):
             return None
