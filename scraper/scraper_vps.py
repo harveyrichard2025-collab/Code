@@ -136,7 +136,7 @@ USER_AGENTS = [
 
 # UCC portal map — formation state routes here (UCC §9-307)
 UCC_PORTALS = {
-    "FL": "FL_API",
+    "FL": "https://www.floridasecuredtransactionregistry.com/UCCSearch.aspx",
     "NY": "https://appext20.dos.ny.gov/ucc_public/f?p=2010:1",
     "VA": "https://cis.scc.virginia.gov/",
     "GA": "https://search.gsccca.org/UCC_Search/default.asp",
@@ -1216,79 +1216,6 @@ def _detect_lien_status(content, full_name):
     return "UNVERIFIABLE"
 
 
-def _ucc_florida_post(search_name, full_name):
-    from playwright.sync_api import sync_playwright
-    proxy_dict, proxy_idx = get_next_proxy()
-    if proxy_dict is None:
-        return "UNVERIFIABLE"
-    log(f"  FL UCC: proxy={proxy_dict['server']} idx={proxy_idx} search='{search_name}'")
-    ok = False
-    browser = None
-    context = None
-    page = None
-    try:
-        with sync_playwright() as p:
-            browser, context = launch_browser(p, proxy_dict=proxy_dict)
-            page = context.new_page()
-            Stealth().apply_stealth_sync(page)
-            page.goto("https://www.floridasecuredtransactionregistry.com/UCCSearch.aspx",
-                       timeout=120000, wait_until="commit")
-            page.wait_for_timeout(10000)
-            human_delay("read")
-            human_mouse_move(page)
-            human_scroll(page)
-            human_delay("short")
-            human_mouse_move(page)
-            filled = False
-            for sel in ("input[id*='DebtorName']", "input[name*='DebtorName']",
-                        "input[name*='debtor']", "input[type='text']:first-of-type"):
-                try:
-                    page.wait_for_selector(sel, timeout=5000)
-                    human_type(page, sel, search_name)
-                    filled = True
-                    break
-                except Exception:
-                    continue
-            if not filled:
-                log("  FL UCC: could not find debtor name field", "WARNING")
-                return "UNVERIFIABLE"
-            human_delay("think")
-            submitted = False
-            for sel in ("input[type='submit']", "button[type='submit']",
-                        "input[value='Search']", "button:has-text('Search')"):
-                try:
-                    page.click(sel)
-                    submitted = True
-                    break
-                except Exception:
-                    continue
-            if not submitted:
-                page.keyboard.press("Enter")
-            page.wait_for_timeout(5000)
-            page.wait_for_load_state("networkidle", timeout=120000)
-            content = page.content()
-            ok = True
-            return _detect_lien_status(content, full_name)
-    except Exception as e:
-        err_msg = str(e)
-        if "ERR_TUNNEL_CONNECTION_FAILED" in err_msg:
-            log(f"  FL UCC proxy tunnel failed — marking UNVERIFIABLE, no retry", "WARNING")
-        else:
-            log(f"  FL UCC error: {err_msg[:60]}", "WARNING")
-        return "UNVERIFIABLE"
-    finally:
-        if page:
-            try: page.close()
-            except Exception: pass
-        if context:
-            try: context.close()
-            except Exception: pass
-        if browser:
-            try: browser.close()
-            except Exception: pass
-        mark_proxy_result(proxy_idx, ok)
-
-
 def _ucc_portal_search(state, url, search_term, proxy_dict, proxy_idx):
     """Navigate a UCC portal and submit a debtor-name search. Returns the result
     page HTML, or None if the portal could not be searched (no debtor-name field
@@ -1319,6 +1246,7 @@ def _ucc_portal_search(state, url, search_term, proxy_dict, proxy_idx):
             human_mouse_move(page)
 
             selectors = [
+                "input[name='SearchCriteria']",
                 "input[name*='DebtorName']", "input[id*='DebtorName']",
                 "input[name*='debtor']", "input[id*='debtor']",
                 "input[name*='Debtor']", "input[name*='SearchName']",
@@ -1378,7 +1306,7 @@ def _ucc_portal_search(state, url, search_term, proxy_dict, proxy_idx):
 
 def _ucc_playwright(state, search_name, full_name, proxy_dict, proxy_idx):
     url = UCC_PORTALS.get(state)
-    if not url or url in ("FL_API", "SKIP"):
+    if not url or url == "SKIP":
         return "UNVERIFIABLE"
     content = _ucc_portal_search(state, url, search_name, proxy_dict, proxy_idx)
     if content is None:
@@ -1391,17 +1319,20 @@ def check_ucc_lien(company_name, formation_state, physical_state=""):
     if used_fallback:
         log(f"  No formation state on file — using physical state {state} as fallback")
     if not state:
+        log(f"  UCC skip '{company_name[:30]}': no formation or physical state on file", "WARNING")
         return "UNVERIFIABLE"
     if state in TIER2_UCC_STATES:
+        log(f"  UCC skip '{company_name[:30]}': state {state} is TIER2 (no portal)")
         return "TIER2_STATE"
-    if state not in UCC_PORTALS or UCC_PORTALS[state] == "SKIP":
+    if state not in UCC_PORTALS:
+        log(f"  UCC skip '{company_name[:30]}': state {state} not in UCC portal map", "WARNING")
+        return "UNVERIFIABLE"
+    if UCC_PORTALS[state] == "SKIP":
+        log(f"  UCC skip '{company_name[:30]}': state {state} portal marked SKIP", "WARNING")
         return "UNVERIFIABLE"
 
     search_name = _clean_company_name(company_name)
     human_delay("medium")
-    if state == "FL":
-        return _ucc_florida_post(search_name, company_name)
-
     proxy_dict, proxy_idx = get_next_proxy()
     if proxy_dict is None:
         return "UNVERIFIABLE"
@@ -1679,7 +1610,7 @@ def run_expired_liens(limit=100):
         if total_saved >= limit:
             break
         url = UCC_PORTALS.get(state)
-        if not url or url in ("FL_API", "SKIP"):
+        if not url or url == "SKIP":
             continue
         log(f"  Searching {state} for {current_month} expired liens...")
         leads = _search_expired_liens_state(state, url, month_start, month_end)
