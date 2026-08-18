@@ -47,10 +47,16 @@ EMAIL_FROM      = "harveyrichard2025@gmail.com"
 # WEBSHARE PROXIES — UCC portals + SAFER (VPS IP blocked by SAFER)
 # ═════════════════════════════════════════════════════════════
 _RAW_PROXIES = [
-    "fzxjsoui:tktu2b9uv8rm@31.56.127.193:7684",
-    "fzxjsoui:tktu2b9uv8rm@198.23.243.226:6361",
-    "fzxjsoui:tktu2b9uv8rm@38.154.185.97:6370",
-    "fzxjsoui:tktu2b9uv8rm@191.96.254.138:6185",
+    "fzxjsoui-US-1:tktu2b9uv8rm@p.webshare.io:80",
+    "fzxjsoui-US-2:tktu2b9uv8rm@p.webshare.io:80",
+    "fzxjsoui-US-3:tktu2b9uv8rm@p.webshare.io:80",
+    "fzxjsoui-US-4:tktu2b9uv8rm@p.webshare.io:80",
+    "fzxjsoui-US-5:tktu2b9uv8rm@p.webshare.io:80",
+    "fzxjsoui-US-6:tktu2b9uv8rm@p.webshare.io:80",
+    "fzxjsoui-US-7:tktu2b9uv8rm@p.webshare.io:80",
+    "fzxjsoui-US-8:tktu2b9uv8rm@p.webshare.io:80",
+    "fzxjsoui-US-9:tktu2b9uv8rm@p.webshare.io:80",
+    "fzxjsoui-US-10:tktu2b9uv8rm@p.webshare.io:80",
 ]
 
 
@@ -702,6 +708,15 @@ def human_mouse_move(page):
         pass
 
 
+def human_scroll(page):
+    try:
+        for _ in range(random.randint(1, 3)):
+            page.mouse.wheel(0, random.randint(80, 300))
+            gaussian_delay(0.3, 0.1, 0.15, 0.6)
+    except Exception:
+        pass
+
+
 def launch_browser(p, proxy_dict=None, ignore_cert_errors=False):
     """Launch Chromium with proxy at BOTH launch() and new_context().
 
@@ -1202,32 +1217,76 @@ def _detect_lien_status(content, full_name):
 
 
 def _ucc_florida_post(search_name, full_name):
-    try:
-        session = _requests_session()
-        resp = session.get("https://www.floridasecuredtransactionregistry.com/UCCSearch.aspx", timeout=20)
-        if resp is None or resp.status_code != 200:
-            return "UNVERIFIABLE"
-        html = resp.text
-        vs_match = re.search(r'__VIEWSTATE[^>]*value="([^"]+)"', html)
-        ev_match = re.search(r'__EVENTVALIDATION[^>]*value="([^"]+)"', html)
-        if not vs_match or not ev_match:
-            log("  FL UCC: could not locate postback tokens — page structure may have changed", "WARNING")
-            return "UNVERIFIABLE"
-        vs, ev = vs_match.group(1), ev_match.group(1)
-        human_delay("short")
-        resp2 = session.post(
-            "https://www.floridasecuredtransactionregistry.com/UCCSearch.aspx",
-            data={"__VIEWSTATE": vs, "__EVENTVALIDATION": ev,
-                  "ctl00$ContentPlaceHolder1$txtDebtorName": search_name,
-                  "ctl00$ContentPlaceHolder1$btnSearch": "Search"},
-            timeout=30,
-        )
-        if resp2 is None:
-            return "UNVERIFIABLE"
-        return _detect_lien_status(resp2.text, full_name)
-    except Exception as e:
-        log(f"  FL UCC error: {str(e)[:60]}", "WARNING")
+    from playwright.sync_api import sync_playwright
+    proxy_dict, proxy_idx = get_next_proxy()
+    if proxy_dict is None:
         return "UNVERIFIABLE"
+    log(f"  FL UCC: proxy={proxy_dict['server']} idx={proxy_idx} search='{search_name}'")
+    ok = False
+    browser = None
+    context = None
+    page = None
+    try:
+        with sync_playwright() as p:
+            browser, context = launch_browser(p, proxy_dict=proxy_dict)
+            page = context.new_page()
+            Stealth().apply_stealth_sync(page)
+            page.goto("https://www.floridasecuredtransactionregistry.com/UCCSearch.aspx",
+                       timeout=120000, wait_until="commit")
+            page.wait_for_timeout(10000)
+            human_delay("read")
+            human_mouse_move(page)
+            human_scroll(page)
+            human_delay("short")
+            human_mouse_move(page)
+            filled = False
+            for sel in ("input[id*='DebtorName']", "input[name*='DebtorName']",
+                        "input[name*='debtor']", "input[type='text']:first-of-type"):
+                try:
+                    page.wait_for_selector(sel, timeout=5000)
+                    human_type(page, sel, search_name)
+                    filled = True
+                    break
+                except Exception:
+                    continue
+            if not filled:
+                log("  FL UCC: could not find debtor name field", "WARNING")
+                return "UNVERIFIABLE"
+            human_delay("think")
+            submitted = False
+            for sel in ("input[type='submit']", "button[type='submit']",
+                        "input[value='Search']", "button:has-text('Search')"):
+                try:
+                    page.click(sel)
+                    submitted = True
+                    break
+                except Exception:
+                    continue
+            if not submitted:
+                page.keyboard.press("Enter")
+            page.wait_for_timeout(5000)
+            page.wait_for_load_state("networkidle", timeout=120000)
+            content = page.content()
+            ok = True
+            return _detect_lien_status(content, full_name)
+    except Exception as e:
+        err_msg = str(e)
+        if "ERR_TUNNEL_CONNECTION_FAILED" in err_msg:
+            log(f"  FL UCC proxy tunnel failed — marking UNVERIFIABLE, no retry", "WARNING")
+        else:
+            log(f"  FL UCC error: {err_msg[:60]}", "WARNING")
+        return "UNVERIFIABLE"
+    finally:
+        if page:
+            try: page.close()
+            except Exception: pass
+        if context:
+            try: context.close()
+            except Exception: pass
+        if browser:
+            try: browser.close()
+            except Exception: pass
+        mark_proxy_result(proxy_idx, ok)
 
 
 def _ucc_portal_search(state, url, search_term, proxy_dict, proxy_idx):
@@ -1251,9 +1310,12 @@ def _ucc_portal_search(state, url, search_term, proxy_dict, proxy_idx):
             browser, context = launch_browser(p, proxy_dict=proxy_dict, ignore_cert_errors=(state == "PA"))
             page = context.new_page()
             Stealth().apply_stealth_sync(page)
-            page.goto(url, timeout=90000, wait_until="commit")
+            page.goto(url, timeout=120000, wait_until="commit")
             page.wait_for_timeout(15000)
             human_delay("read")
+            human_mouse_move(page)
+            human_scroll(page)
+            human_delay("short")
             human_mouse_move(page)
 
             selectors = [
@@ -1267,7 +1329,7 @@ def _ucc_portal_search(state, url, search_term, proxy_dict, proxy_idx):
             filled = False
             for sel in selectors:
                 try:
-                    page.wait_for_selector(sel, timeout=3000)
+                    page.wait_for_selector(sel, timeout=5000)
                     human_type(page, sel, search_term)
                     filled = True
                     break
@@ -1290,12 +1352,16 @@ def _ucc_portal_search(state, url, search_term, proxy_dict, proxy_idx):
                 page.keyboard.press("Enter")
 
             page.wait_for_timeout(5000)
-            page.wait_for_load_state("networkidle", timeout=90000)
+            page.wait_for_load_state("networkidle", timeout=120000)
             content = page.content()
             ok = True
             return content
     except Exception as e:
-        log(f"  {state} UCC portal search error ({search_term}): {str(e)[:70]}", "WARNING")
+        err_msg = str(e)
+        if "ERR_TUNNEL_CONNECTION_FAILED" in err_msg:
+            log(f"  {state} UCC proxy tunnel failed — marking UNVERIFIABLE, no retry ({search_term})", "WARNING")
+        else:
+            log(f"  {state} UCC portal search error ({search_term}): {err_msg[:70]}", "WARNING")
         return None
     finally:
         if page:
